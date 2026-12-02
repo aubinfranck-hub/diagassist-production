@@ -6492,16 +6492,27 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             });
           }
         } else if (message.type === "image" || message.type === "video" || message.type === "media") {
+          const mediaAck = (status: "ok" | "error", text: string) => {
+            if (clientWs.readyState === clientWs.OPEN) {
+              clientWs.send(JSON.stringify({ type: "mediaAck", id: message.id, status, message: text }));
+            }
+          };
           if (geminiSession) {
-            console.log("[WebSocket] Sending realtime media/image input to Gemini Live session via sendRealtimeInput...");
+            const imageData = message.data || message.image;
+            const mimeType = message.mimeType || "image/jpeg";
+            if (typeof imageData !== "string" || !imageData || imageData.length > 6_000_000 || mimeType !== "image/jpeg") {
+              mediaAck("error", "Photo non prise en charge. Réessayez avec une image JPEG.");
+              return;
+            }
             try {
+              geminiSession.sendRealtimeInput({ video: { data: imageData, mimeType } });
               geminiSession.sendRealtimeInput({
-                video: { data: message.data || message.image, mimeType: message.mimeType || "image/jpeg" }
+                text: "Analyse la photo qui vient d’être transmise. Décris brièvement ce qui est lisible et utile au diagnostic. Si elle est illisible, demande une photo plus nette sans inventer de code défaut.",
               });
-              clientWs.send(JSON.stringify({ type: "mediaAck", status: "ok", message: "Photo transmise à Gemini Live." }));
-            } catch (err: any) {
-              console.error("[WebSocket] Failed to send realtime image to Gemini Live:", err);
-              clientWs.send(JSON.stringify({ type: "error", message: "Impossible d'envoyer la photo à Gemini Live: " + err.message }));
+              mediaAck("ok", "Photo transmise. Analyse demandée.");
+            } catch (err) {
+              console.error("[WebSocket] Échec de l’envoi de la photo à Gemini Live:", err);
+              mediaAck("error", "Impossible de transmettre la photo à DiagAssist.");
             }
           } else if (deepSeekFallbackActive) {
             // DeepSeek (deepseek-flash) accepte les images : on lui transmet la photo du mécanicien.
@@ -6509,7 +6520,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             const b64 = String(message.data || message.image || "");
             const okMime = ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mime);
             if (!okMime || !b64 || b64.length > 6_000_000) {
-              clientWs.send(JSON.stringify({ type: "error", message: "Photo non prise en charge par le mode secours (JPEG, PNG, GIF ou WebP, taille limitée)." }));
+              mediaAck("error", "Photo non prise en charge par le mode secours (JPEG, PNG, GIF ou WebP, taille limitée).");
             } else {
               try {
                 const caption = String(message.text || message.caption || "").slice(0, 1000);
@@ -6521,15 +6532,15 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                   ],
                   `[photo envoyée] ${prompt}`
                 );
-                clientWs.send(JSON.stringify({ type: "mediaAck", status: "ok", message: "Photo analysée par le mode secours." }));
+                mediaAck("ok", "Photo analysée par le mode secours.");
                 clientWs.send(JSON.stringify({ type: "text", text: fallback.text, fallback: "deepseek" }));
               } catch (dsErr: any) {
                 console.error("[DeepSeek Live Fallback] Erreur sur photo:", dsErr.message || dsErr);
-                clientWs.send(JSON.stringify({ type: "error", message: "Le mode secours n'a pas pu analyser la photo." }));
+                mediaAck("error", "Le mode secours n'a pas pu analyser la photo.");
               }
             }
           } else {
-            clientWs.send(JSON.stringify({ type: "error", message: "Session Gemini Live non active sur le serveur." }));
+            mediaAck("error", "Session Gemini Live non active sur le serveur.");
           }
         } else if (message.type === "context") {
           // Rapport de défaut chargé ou changé pendant l'appel.
