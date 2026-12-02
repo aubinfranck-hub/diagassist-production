@@ -108,7 +108,7 @@ interface CaptureItem {
   id: string;
   kind: "image" | "video" | "file";
   url: string;
-  status: "envoi" | "ok";
+  status: "envoi" | "ok" | "erreur";
   base64?: string;
   mimeType?: string;
   fileName?: string;
@@ -788,7 +788,6 @@ export default function DiagAssistLiveScreen({
           return;
         }
         console.log("[LiveWS] Connected to Gemini Live server.");
-        reconnectAttemptsRef.current = 0; // connexion réussie, on réinitialise le compteur
 
         const contextText = buildReportContext(diagnosis);
 
@@ -798,17 +797,26 @@ export default function DiagAssistLiveScreen({
           resumeHandle: resumeHandleRef.current || undefined
         }));
 
-        setCallState("live");
-        setIsLiveActive(true);
-        resetLiveInactivityTimer();
-        playNotificationSound();
-        setToast("Duplex vocal actif — Parlez à voix haute, DiagAssist vous écoute.");
       };
 
+      let liveMicReady = false;
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === "audio") {
+          if (msg.type === "connected") {
+            liveMicReady = msg.fallback !== "deepseek";
+            reconnectAttemptsRef.current = 0;
+            setCallState("live");
+            setIsLiveActive(true);
+            resetLiveInactivityTimer();
+            playNotificationSound();
+            setToast(liveMicReady ? "Connexion vocale active." : "Mode secours : écrivez ou envoyez une photo. Le micro est indisponible.");
+          } else if (msg.type === "mediaAck") {
+            setCaptures((items) => items.map((item) =>
+              item.id === msg.id ? { ...item, status: msg.status === "ok" ? "ok" : "erreur" } : item
+            ));
+            setToast(msg.message);
+          } else if (msg.type === "audio") {
             globalAdManager.setGeminiSpeakingStatus(true);
             playAudioChunk(msg.audio);
           } else if (msg.type === "resumeHandle") {
@@ -871,6 +879,9 @@ export default function DiagAssistLiveScreen({
 
       ws.onclose = (ev) => {
         console.log("[LiveWS] WebSocket closed.");
+        if (wsRef.current === ws) {
+          setCaptures((items) => items.map((item) => item.status === "envoi" ? { ...item, status: "erreur" } : item));
+        }
         if (ev.code === 4008 || ev.code === 4009) reconnectAttemptsRef.current = 99;
         // Reconnexion automatique uniquement si la coupure est INATTENDUE (l'utilisateur n'a pas
         // raccroché lui-même — stopLiveCallSession met wsRef.current à null avant de fermer).
@@ -907,7 +918,7 @@ export default function DiagAssistLiveScreen({
       processor.connect(inputCtx.destination);
 
       processor.onaudioprocess = (e) => {
-        if (ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
+        if (liveMicReady && ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
           // AMÉLIORATION : en connexion faible (4G dégradée/3G), l'envoi du micro peut prendre du
           // retard sur le WebSocket. Sans garde-fou, les paquets s'accumulent en file d'attente et
           // arrivent de plus en plus en retard — Gemini "n'entend plus bien" ce qui vient de se
@@ -989,20 +1000,6 @@ export default function DiagAssistLiveScreen({
     return callState === "live" && wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN;
   };
 
-  // Dedicated function for sending an image during an active Gemini Live call via sendRealtimeInput
-  const sendImageDuringLive = async (base64Data: string, mimeType: string, fileName: string) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      throw new Error("Session Gemini Live inexistante ou déconnectée");
-    }
-
-    console.log("[LiveWS] Sending realtime image input to Gemini Live session via sendRealtimeInput...");
-    wsRef.current.send(JSON.stringify({
-      type: "image",
-      data: base64Data,
-      mimeType: mimeType.startsWith("image/") ? mimeType : "image/jpeg"
-    }));
-  };
-
   // Automatic Vocal Ad Triggering between AI messages (respects priority, interval, and max limits)
   const maybeTriggerAutomaticVocalAd = () => {
     // Les appels Live sont strictement mono-voix : aucune annonce commerciale pendant le duplex.
@@ -1028,6 +1025,10 @@ export default function DiagAssistLiveScreen({
 
   // Main image handler handling both Live active and Live inactive scenarios cleanly
   const handleImageInput = async (file: File) => {
+    if (callState === "connecting") {
+      setToast("Attendez que la connexion vocale soit prête avant d’envoyer la photo.");
+      return;
+    }
     if (file.size > 25 * 1024 * 1024) {
       setToast("⚠️ Fichier trop volumineux (25 Mo max).");
       return;
@@ -1060,11 +1061,28 @@ export default function DiagAssistLiveScreen({
         // --- 1. SESSION LIVE ACTIVE ---
         // Send image via sendRealtimeInput without interrupting the Live session or changing state
         try {
-          await sendImageDuringLive(base64Data, mimeType, file.name);
-          setToast(`✓ Photo envoyée à Gemini (${file.name}) — Analyse Live en cours...`);
-          setCaptures((c) =>
-            c.map((x) => (x.id === newItem.id ? { ...x, status: "ok" } : x))
-          );
+          if (kind !== "image") throw new Error("Seules les images sont prises en charge en direct.");
+          const socket = wsRef.current;
+          const bitmap = await createImageBitmap(file);
+          let jpeg: string;
+          try {
+            const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("Conversion de la photo indisponible.");
+            context.fillStyle = "#fff";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            jpeg = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
+          } finally {
+            bitmap.close();
+          }
+          if (!socket || socket !== wsRef.current || socket.readyState !== WebSocket.OPEN) {
+            throw new Error("Connexion vocale interrompue pendant la préparation de la photo.");
+          }
+          socket.send(JSON.stringify({ type: "image", id: newItem.id, data: jpeg, mimeType: "image/jpeg" }));
         } catch (err) {
           console.error("Erreur lors de l'envoi de l'image à Gemini Live:", err);
           setToast("⚠️ Impossible d'envoyer la photo. Vérifiez que la session de diagnostic est toujours active.");
@@ -1799,6 +1817,8 @@ export default function DiagAssistLiveScreen({
               >
                 {c.status === "ok" ? (
                   <CheckCircle2 size={11} color={T.confirm} />
+                ) : c.status === "erreur" ? (
+                  <span aria-label="Échec de l’envoi" style={{ color: "#ff8080" }}>!</span>
                 ) : (
                   <span
                     style={{
