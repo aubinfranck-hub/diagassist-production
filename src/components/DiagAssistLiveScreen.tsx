@@ -147,6 +147,7 @@ export default function DiagAssistLiveScreen({
   const [callState, setCallState] = useState<"idle" | "connecting" | "live">(
     isLiveActive ? "live" : "idle"
   );
+  const [textFallback, setTextFallback] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [captures, setCaptures] = useState<CaptureItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -749,12 +750,18 @@ export default function DiagAssistLiveScreen({
     stopAllAudioPlayback();
     stopSpeech();
     setCallState("connecting");
+    setTextFallback(false);
+    setIsLiveActive(false);
     setLiveWhatsappUrl(null);
     playMicStartSound();
 
     try {
       // 1. Acquire mic stream
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (generation !== callGenerationRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       micStreamRef.current = stream;
 
       // 2. Audio Contexts (16kHz for input mic, 24kHz for Gemini output)
@@ -770,6 +777,8 @@ export default function DiagAssistLiveScreen({
       // (texte affiché normalement). On force explicitement la reprise des deux contextes.
       if (inputCtx.state === "suspended") await inputCtx.resume();
       if (outputCtx.state === "suspended") await outputCtx.resume();
+
+      if (generation !== callGenerationRef.current) return;
 
       // 3. Connect WebSocket
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -800,11 +809,18 @@ export default function DiagAssistLiveScreen({
       };
 
       let liveMicReady = false;
+      let disconnectMessage = "Connexion vocale indisponible. Réessayez ou utilisez le diagnostic écrit.";
+      const readyTimeout = setTimeout(() => {
+        if (wsRef.current === ws && generation === callGenerationRef.current) ws.close();
+      }, 20_000);
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws || generation !== callGenerationRef.current) return;
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "connected") {
+            clearTimeout(readyTimeout);
             liveMicReady = msg.fallback !== "deepseek";
+            setTextFallback(!liveMicReady);
             reconnectAttemptsRef.current = 0;
             setCallState("live");
             setIsLiveActive(true);
@@ -824,7 +840,8 @@ export default function DiagAssistLiveScreen({
           } else if (msg.type === "limit") {
             // Limite atteinte côté serveur : pas de reconnexion automatique.
             reconnectAttemptsRef.current = 99;
-            setToast(msg.message || "Limite d'appel atteinte.");
+            disconnectMessage = msg.message || "Limite d'appel atteinte.";
+            setToast(disconnectMessage);
           } else if (msg.type === "interrupted") {
             globalAdManager.setGeminiSpeakingStatus(false);
             stopAllAudioPlayback();
@@ -872,16 +889,19 @@ export default function DiagAssistLiveScreen({
       };
 
       ws.onerror = (err) => {
+        if (wsRef.current !== ws || generation !== callGenerationRef.current) return;
         console.warn("WebSocket Live error:", err);
         // Ne pas lancer une deuxième voix locale ici : on attend onclose et sa reconnexion.
         setToast("Connexion vocale instable — reconnexion en cours...");
       };
 
       ws.onclose = (ev) => {
+        clearTimeout(readyTimeout);
+        if (wsRef.current !== ws || generation !== callGenerationRef.current) return;
         console.log("[LiveWS] WebSocket closed.");
-        if (wsRef.current === ws) {
-          setCaptures((items) => items.map((item) => item.status === "envoi" ? { ...item, status: "erreur" } : item));
-        }
+        setCaptures((items) => items.map((item) => item.status === "envoi" ? { ...item, status: "erreur" } : item));
+        setCallState("connecting");
+        setIsLiveActive(false);
         if (ev.code === 4008 || ev.code === 4009) reconnectAttemptsRef.current = 99;
         // Reconnexion automatique uniquement si la coupure est INATTENDUE (l'utilisateur n'a pas
         // raccroché lui-même — stopLiveCallSession met wsRef.current à null avant de fermer).
@@ -891,7 +911,7 @@ export default function DiagAssistLiveScreen({
           setToast(`Connexion vocale interrompue — nouvelle tentative (${reconnectAttemptsRef.current}/2)...`);
           reconnectTimerRef.current = setTimeout(() => {
             reconnectTimerRef.current = null;
-            if (wsRef.current === ws && generation === callGenerationRef.current && isLiveActive) {
+            if (wsRef.current === ws && generation === callGenerationRef.current) {
               // Nettoyage complet avant de recréer le WebSocket et les AudioContexts.
               wsRef.current = null;
               try { micStreamRef.current?.getTracks().forEach((track) => track.stop()); } catch {}
@@ -906,6 +926,9 @@ export default function DiagAssistLiveScreen({
               startLiveCallSession();
             }
           }, 900);
+        } else {
+          stopLiveCallSession();
+          setToast(disconnectMessage);
         }
       };
 
@@ -934,13 +957,12 @@ export default function DiagAssistLiveScreen({
       };
 
     } catch (err: any) {
+      if (generation !== callGenerationRef.current) return;
       console.warn("Could not start WebSocket Live Audio stream:", err);
-      // Fallback to active live state with SpeechSynthesis
-      setCallState("live");
-      setIsLiveActive(true);
-      setToast("Avis : Duplex micro local actif (Synthèse vocale Gemini active).");
-      // Initial greeting aloud
-      speakText("Je suis DiagAssist, à votre écoute.");
+      stopLiveCallSession();
+      setToast(err?.name === "NotAllowedError"
+        ? "Micro bloqué. Autorisez-le dans votre navigateur ou utilisez le diagnostic écrit."
+        : "Impossible de démarrer le vocal. Réessayez ou utilisez le diagnostic écrit.");
     }
   };
 
@@ -948,6 +970,10 @@ export default function DiagAssistLiveScreen({
   const stopLiveCallSession = () => {
     resumeHandleRef.current = null; // un nouvel appel repart d'une session neuve
     setLivePartCards([]);
+    reconnectAttemptsRef.current = 0;
+    if (wsRef.current) {
+      setCaptures((items) => items.map((item) => item.status === "envoi" ? { ...item, status: "erreur" } : item));
+    }
     playMicStopSound();
 
     callGenerationRef.current++;
@@ -990,6 +1016,7 @@ export default function DiagAssistLiveScreen({
     stopSpeech();
 
     setCallState("idle");
+    setTextFallback(false);
     setIsLiveActive(false);
     setCurrentlySpeakingId(null);
     setToast("Appel vocal terminé.");
@@ -1226,7 +1253,8 @@ export default function DiagAssistLiveScreen({
         <div style={{ display: "flex", gap: 6 }}>
           <button
             onClick={() => setIsMuted(!isMuted)}
-            title={isMuted ? "Micro coupé" : "Micro actif"}
+            disabled={textFallback}
+            title={textFallback ? "Micro indisponible en mode secours" : isMuted ? "Micro coupé" : "Micro actif"}
             style={{
               padding: "6px 8px",
               borderRadius: 8,
@@ -1540,7 +1568,9 @@ export default function DiagAssistLiveScreen({
               animation: callState === "live" ? "dotBlink 1.4s infinite" : "none",
             }}
           />
-          DUPLEX TEMPS RÉEL {callState === "live" ? "· ACTIF" : ""}
+          {callState === "live" && textFallback
+            ? "MODE SECOURS · MICRO INDISPONIBLE"
+            : `DUPLEX TEMPS RÉEL${callState === "live" ? " · ACTIF" : ""}`}
         </div>
 
         {/* Bouton Orbe Central */}
@@ -1591,7 +1621,7 @@ export default function DiagAssistLiveScreen({
           {callState === "idle" &&
             "Appuyez pour parler avec DiagAssist en direct pendant votre intervention."}
           {callState === "connecting" && "Établissement de la connexion vocale…"}
-          {callState === "live" && "En écoute — vous pouvez aussi joindre une photo ou vidéo à tout moment."}
+          {callState === "live" && "Vous pouvez envoyer une photo pendant la session."}
         </div>
 
         {callState === "live" && (

@@ -6053,6 +6053,7 @@ RAPPEL FINAL (MODE VOCAL, NON NÉGOCIABLE) : deux phrases maximum. Jamais de "Bo
           const livePhone = (clientWs as any)._authPhone || "";
           liveAgentState = await resumeLiveAgentState(livePhone, liveAgentSessionId, diagnosticContext);
           await saveLiveAgentState(livePhone, liveAgentState);
+          if (isClosed) return;
           clientWs.send(JSON.stringify({ type: "agentState", sessionId: liveAgentSessionId, phase: liveAgentState.phase, resumed: liveAgentState.tour > 0 }));
           const liveNameInstruction = getNameInstruction((clientWs as any)._authPhone);
           const authPhoneForHistory = (clientWs as any)._authPhone;
@@ -6422,7 +6423,12 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
               }
             };
 
-            geminiSession = await connectLiveWithRotation(buildLiveConnect(incomingResume));
+            const connectedSession = await connectLiveWithRotation(buildLiveConnect(incomingResume));
+            if (isClosed) {
+              try { connectedSession.close(); } catch {}
+              return;
+            }
+            geminiSession = connectedSession;
 
             console.log("[WebSocket] Gemini Live session connected successfully.");
             clientWs.send(JSON.stringify({ type: "connected" }));
@@ -6460,6 +6466,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                         : "DiagAssist, signale ta présence immédiatement pour confirmer la connexion en direct en disant : 'Je suis DiagAssist, à votre écoute.' puis demande le véhicule et le symptôme ou le code défaut.");
 
           } catch (err: any) {
+            if (isClosed) return;
             console.error("[WebSocket] Failed to connect to Gemini Live:", err);
             const deepSeekKeyConfigured = Boolean((process.env.DEEPSEEK_API_KEY || "").trim());
             if (deepSeekKeyConfigured) {
