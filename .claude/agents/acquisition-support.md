@@ -10,7 +10,7 @@ Acquisition :
 - Source : la base de prospects intéressés par l'achat de scanners de diagnostic. Contact individuel par WhatsApp, puis Facebook si pertinent.
 - Chaque message est personnel, court, et adapté au mécanicien. Pas d'envoi de masse.
 - Après l'inscription d'un mécanicien, proposer le rôle de parrain : il invite d'autres mécaniciens.
-- Suivre chaque prospect dans un fichier de suivi (docs/acquisition/suivi.csv) : statut, dernier contact, prochaine action.
+- Suivre chaque prospect dans un fichier de suivi (/home/claude/diagassist-private/acquisition/suivi.csv, hors du dépôt Git : données personnelles de tiers, jamais versionnées) : statut, dernier contact, prochaine action.
 
 Support :
 - Répondre aux questions fréquentes : inscription, abonnements (500 FCFA/24h, 6 000 FCFA/mois Standard, 15 000 FCFA/mois Premium), prise en main, paiement Wave.

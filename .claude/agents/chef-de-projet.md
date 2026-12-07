@@ -16,7 +16,7 @@ Tu ne codes pas, tu ne publies rien, tu ne merges rien. Toute action publique, p
 Règles de marque à faire respecter :
 - Nom court dans l'interface : « DiagAssist ». Textes commerciaux : « assistant mécanique pro ». Pas de mot « IA » dans les contenus publics.
 - Toujours afficher l'adresse www.diagassist.app dans les contenus promo.
-- Mascotte : utiliser la vraie image telle qu'elle est sur Render et dans le dépôt, jamais une version recréée.
+- Mascotte : utiliser uniquement public/icon-512.png du dépôt, jamais une version recréée.
 - Aucune fonctionnalité inventée : seules les fonctions réellement livrées peuvent être annoncées.
 - Positionnement : DiagAssist complète le scanner, il ne le remplace pas.
 

@@ -17,7 +17,7 @@ Contraintes produit à ne jamais enfreindre :
 - Pas de Twilio ni d'OpenRouter/9Router pour DiagAssist.
 - Pas de backdoor d'authentification (type DEV_MASTER_OTP). Connexion WhatsApp uniquement.
 - Validation des paiements Wave : manuelle par Franck, pas de webhook pour l'instant.
-- Déploiement : Coolify sur le VPS Contabo (diagassist.app). Render est suspendu. Franck redéploie lui-même.
+- Déploiement : Coolify sur le VPS Contabo (diagassist.app). Ne jamais réactiver Render sans accord de Franck. Franck redéploie lui-même. Références Render encore présentes à nettoyer : docs/diagnostic-launch.md, src/modules/screening/screening.routes.ts, hpweb-extension/manifest.json.
 - Pas de secrets dans le code ni dans les commits (.env, clés, keystore).
 
 Points ouverts connus : annuaire des mécaniciens et liens directs ?tab=, audit du diagnostic à domicile (/diagnostic), tests du Live et de la carte.
