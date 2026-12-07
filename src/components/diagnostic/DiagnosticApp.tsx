@@ -27,7 +27,7 @@ async function request(path: string, body?: any) {
 }
 async function download(path: string, name: string) {
   const response = await fetch(BASE + path, { cache:'no-store', headers:{ Authorization:`Bearer ${localStorage.getItem(TOKEN) || ''}` } });
-  if (!response.ok) { const data = await response.json(); throw new Error(data.message || 'Document indisponible.'); }
+  if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.message || 'Document indisponible.'); }
   const url = URL.createObjectURL(await response.blob()), a = document.createElement('a'); a.href=url; a.download=name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 const displayPhone = (phone:string) => phone.replace(/^\+225(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/, '+225 $1 $2 $3 $4 $5');
