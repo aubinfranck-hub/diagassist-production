@@ -1,4 +1,4 @@
-export type VehicleSource = "hp_web" | "cache" | "manual";
+export type VehicleSource = "hp_web" | "nhtsa_vpic" | "cache" | "manual";
 
 export interface VehicleContext {
   vin?: string;

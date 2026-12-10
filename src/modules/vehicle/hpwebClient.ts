@@ -25,7 +25,7 @@ function cleanQuery(q: VehicleSearchQuery): VehicleSearchQuery {
 }
 
 export class HpWebGateway implements VehicleDataGateway {
-  async lookup(query: VehicleSearchQuery): Promise<VehicleContext[]> {
+  async lookup(query: VehicleSearchQuery, timeoutMs = 20000): Promise<VehicleContext[]> {
     const cleaned = cleanQuery(query);
     const key = keyOf(cleaned);
     const cached = cache.get(key);
@@ -37,7 +37,7 @@ export class HpWebGateway implements VehicleDataGateway {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const response = await fetch(base + "/vehicle/search", {
@@ -74,8 +74,8 @@ export class HpWebGateway implements VehicleDataGateway {
 
 export const hpWebGateway = new HpWebGateway();
 
-export async function searchHpWeb(query: VehicleSearchQuery): Promise<VehicleContext[]> {
-  return hpWebGateway.lookup(query);
+export async function searchHpWeb(query: VehicleSearchQuery, timeoutMs?: number): Promise<VehicleContext[]> {
+  return hpWebGateway.lookup(query, timeoutMs);
 }
 
 export type HpWebNavAction = "open" | "snapshot" | "click" | "type" | "select" | "back";
