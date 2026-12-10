@@ -1,18 +1,26 @@
 import type { Express, Request, Response } from "express";
 import { searchHpWeb } from "./hpwebClient";
+import { normalizeVin, resolveVin } from "./vinResolver";
 import type { VehicleSearchQuery } from "./vehicleContext";
 
 export function registerHpWebRoutes(
   app: Express,
   requireAuth: (req: Request, res: Response, next: () => void) => void,
 ): void {
-  app.post("/api/vehicle/hp-web/search", requireAuth, async (req: any, res: any) => {
+  app.post(["/api/vehicle/vin", "/api/vehicle/hp-web/search"], requireAuth, async (req: any, res: any) => {
     try {
       const body = req.body || {};
+      res.set("Cache-Control", "no-store");
+      if (req.path === "/api/vehicle/vin" || (body.vin !== undefined && body.vin !== "")) {
+        const vin = normalizeVin(body.vin);
+        if (!vin) return res.status(400).json({ success: false, status: "invalid", results: [], message: "VIN invalide : 17 caractères, sans I, O ni Q." });
+        const data = await resolveVin(vin);
+        const unavailable = data.status === "unavailable";
+        return res.status(unavailable ? 503 : 200).json({ success: !unavailable, ...data });
+      }
       // Champs bornés : le gateway est payant et le cache est en mémoire.
       const text = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
       const query: VehicleSearchQuery = {
-        vin: text(body.vin, 17),
         make: text(body.make, 40),
         model: text(body.model, 60),
         year: typeof body.year === "number" && Number.isInteger(body.year) && body.year > 1950 && body.year < 2100 ? body.year : text(body.year, 4),
@@ -27,7 +35,7 @@ export function registerHpWebRoutes(
       const results = await searchHpWeb(query);
       return res.json({ success: true, results });
     } catch (error: any) {
-      console.error("[HP-WEB] Recherche:", error?.message || error);
+      console.error("[HP-WEB] Échec de la recherche véhicule");
       return res.status(502).json({
         success: false,
         message: "La base technique HP-Web est momentanément indisponible.",

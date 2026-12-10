@@ -26,6 +26,7 @@ import { planLiveDiagnostic as planLiveDiagnosticLocal } from "./src/modules/liv
 import { initGestionSchema, registerGestionRoutes, syncAllShop as syncGestionShop } from "./src/modules/gestion/gestion";
 import { importCategory, fetchCategory, import3hCategory, fetch3hProducts, fetch3hCategories } from "./src/modules/shop/supplierImport";
 import { registerHpWebRoutes } from "./src/modules/vehicle/hpweb.routes";
+import { findVin, normalizeVin, resolveVin, vinEvidence } from "./src/modules/vehicle/vinResolver";
 import { searchHpWeb, hpWebNav, formatHpWebPage, type HpWebPage } from "./src/modules/vehicle/hpwebClient";
 import { getGeminiKeys } from "./src/utils/geminiKeys";
 
@@ -1939,7 +1940,7 @@ const LIVE_AGENT_TOOL_DECLARATIONS = [
   },
   {
     name: "rechercher_vehicule_hpweb",
-    description: "Recherche le véhicule dans HP-Web par VIN, marque, modèle, année ou motorisation. À utiliser pour identifier précisément le véhicule avant une procédure technique. La recherche est côté serveur et mise en cache ; ne demande jamais les identifiants HP-Web à l'utilisateur.",
+    description: "Identifie par VIN via HP-Web ou vPIC (identification de base), ou cherche par marque, modèle, année ou motorisation dans HP-Web. À utiliser pour identifier précisément le véhicule avant une procédure technique. La recherche est côté serveur et mise en cache ; ne demande jamais les identifiants HP-Web à l'utilisateur.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -2449,7 +2450,7 @@ async function startServer() {
       next();
     } catch (error) { release(); throw error; }
   };
-  app.use(["/api/diagnose", "/api/chat", "/api/tts", "/api/diagnostic/loop", "/api/vehicle/hp-web/search"],
+  app.use(["/api/diagnose", "/api/chat", "/api/tts", "/api/diagnostic/loop", "/api/vehicle/hp-web/search", "/api/vehicle/vin"],
     aiLimiter, requireAuth, (req: any, res: any, next: any) => { Promise.resolve(aiBudget(req, res, next)).catch(next); });
 
   // API Route: Diagnose vehicle issue
@@ -2915,6 +2916,8 @@ RÈGLES DE FORMATAGE VOCAL ET DE TON (CRUCIAL) :
       }
 
       const chatNameInstruction = getNameInstruction(chatPhone);
+      const messageVin = findVin(message);
+      const vinContext = messageVin ? "\n\n" + vinEvidence(await resolveVin(messageVin)) : "";
 
       const systemInstruction = `Tu es DiagAssist, un technicien automobile expérimenté qui accompagne un mécanicien ou un particulier étape par étape dans un diagnostic réel, avec des outils simples et accessibles en Afrique francophone (Côte d'Ivoire / Abidjan). Tu ne réponds jamais comme un dictionnaire de codes défauts. Tu mènes une enquête.
 ${chatNameInstruction}
@@ -2987,17 +2990,14 @@ RECHERCHE WEB EN TEMPS RÉEL (OBLIGATOIRE POUR LES QUESTIONS FACTUELLES PRÉCISE
 Tu as accès à une recherche web en direct. Utilise-la SYSTÉMATIQUEMENT dès que le mécanicien pose une question
 factuelle précise à laquelle ta mémoire seule ne suffit pas à répondre avec certitude, par exemple :
 - Localisation d'une pièce sur un modèle précis ("où est le bouchon de vidange d'huile sur un Mercedes GLB ?")
-- Décodage d'un numéro VIN (position, chiffre) ou identification d'un véhicule à partir de son VIN
+- VIN : utilise le résultat du service VIN ; ne soumets pas de VIN complet à la recherche web.
 - Couples de serrage, capacités (huile, liquide de refroidissement), références de pièces OEM
 - Bulletins constructeur, rappels (recalls), procédures spécifiques à un modèle/année précis
 Ne réponds jamais "je ne sais pas" ou une estimation vague à ce type de question sans avoir d'abord cherché.
 Si la recherche ne donne rien de fiable, dis-le clairement plutôt que d'inventer un chiffre.
 
 RÈGLE DE TRANSPARENCE SUR LA CERTITUDE : distingue toujours ce qui est confirmé par la recherche ("Confirmé : ...")
-de ce qui reste une estimation ("Probable mais non confirmé : ..."). Cas particulier du décodage VIN : tu n'as pas
-accès à une base constructeur officielle, seulement à la recherche web — le décodage d'un VIN par ce biais n'est
-jamais garanti fiable à 100%. Dis-le explicitement ("Sous réserve, à vérifier sur la carte grise") plutôt que de
-donner un résultat avec une fausse assurance.
+de ce qui reste une estimation. Si le service VIN n’a pas confirmé le véhicule, demande la carte grise et ne devine pas son modèle.
 
 CONTEXTE TECHNIQUE DU VÉHICULE ACTUEL :
 ${JSON.stringify(diagnosticContext || {})}
@@ -3067,7 +3067,7 @@ Tes réponses sont lues directement à haute voix. Tu ne dois JAMAIS utiliser de
       const response = await generateContentWithFallbackAndRetry(
         contentsPayload,
         {
-          systemInstruction: systemInstruction + chatMemory,
+          systemInstruction: systemInstruction + chatMemory + vinContext,
           tools: [{ googleSearch: {} }],
         }
       );
@@ -6247,22 +6247,37 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                             } else if (fc.name === "rechercher_fiche_technique") {
                               result = await liveToolSearchTechnicalInfo(String(fc.args?.requete || ""));
                             } else if (fc.name === "rechercher_vehicule_hpweb") {
-                              const results = await searchHpWeb({
-                                vin: fc.args?.vin ? String(fc.args.vin) : undefined,
-                                make: fc.args?.marque ? String(fc.args.marque) : undefined,
-                                model: fc.args?.modele ? String(fc.args.modele) : undefined,
-                                year: fc.args?.annee ? String(fc.args.annee) : undefined,
-                                engine: fc.args?.moteur ? String(fc.args.moteur) : undefined,
-                                q: fc.args?.q ? String(fc.args.q) : undefined,
-                              });
-                              if (results.length === 1 && liveAgentState) {
-                                const v = results[0];
-                                liveAgentState.vehicle = [v.make, v.model, v.year, v.engine].filter(Boolean).join(" ");
-                                liveAgentState.evidence.push("Identification HP-Web : " + JSON.stringify(v));
-                                await saveLiveAgentState((clientWs as any)._authPhone || "", liveAgentState);
-                                clientWs.send(JSON.stringify({ type: "agentState", state: liveAgentState }));
+                              const rawVin = fc.args?.vin ? String(fc.args.vin) : undefined;
+                              const vin = normalizeVin(rawVin);
+                              if (rawVin && !vin) {
+                                result = "VIN invalide : demander le VIN complet à 17 caractères.";
+                              } else if (vin) {
+                                const data = await resolveVin(vin);
+                                const vehicle = data.results[0];
+                                if (vehicle && liveAgentState) {
+                                  liveAgentState.vehicle = [vehicle.make, vehicle.model, vehicle.year, vehicle.engine].filter(Boolean).join(" ");
+                                  liveAgentState.evidence.push(vinEvidence(data));
+                                  await saveLiveAgentState((clientWs as any)._authPhone || "", liveAgentState);
+                                  if (!isClosed) clientWs.send(JSON.stringify({ type: "agentState", state: liveAgentState }));
+                                }
+                                result = JSON.stringify(data);
+                              } else {
+                                const results = await searchHpWeb({
+                                  make: fc.args?.marque ? String(fc.args.marque) : undefined,
+                                  model: fc.args?.modele ? String(fc.args.modele) : undefined,
+                                  year: fc.args?.annee ? String(fc.args.annee) : undefined,
+                                  engine: fc.args?.moteur ? String(fc.args.moteur) : undefined,
+                                  q: fc.args?.q ? String(fc.args.q) : undefined,
+                                });
+                                if (results.length === 1 && liveAgentState) {
+                                  const v = results[0];
+                                  liveAgentState.vehicle = [v.make, v.model, v.year, v.engine].filter(Boolean).join(" ");
+                                  liveAgentState.evidence.push("Identification HP-Web : " + JSON.stringify(v));
+                                  await saveLiveAgentState((clientWs as any)._authPhone || "", liveAgentState);
+                                  clientWs.send(JSON.stringify({ type: "agentState", state: liveAgentState }));
+                                }
+                                result = JSON.stringify({ source: "HP-Web", count: results.length, results });
                               }
-                              result = JSON.stringify({ source: "HP-Web", count: results.length, results });
                             } else if (typeof fc.name === "string" && fc.name.startsWith("hpweb_")) {
                               const navSpec: Record<string, [ "open" | "click" | "type" | "select" | "back", Record<string, unknown> ]> = {
                                 hpweb_page: ["open", {}],
@@ -6427,31 +6442,20 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             console.log("[WebSocket] Gemini Live session connected successfully.");
             clientWs.send(JSON.stringify({ type: "connected" }));
 
-            // Identification HP-Web automatique : si le contexte Live contient un VIN,
-            // la recherche véhicule démarre immédiatement, sans attendre que le modèle
-            // décide d'appeler l'outil. Le résultat est ensuite injecté dans le contexte Live.
-            const contextVinMatch = diagnosticContext.toUpperCase().match(/\b[A-HJ-NPR-Z0-9]{17}\b/);
-            if (contextVinMatch && !incomingResume) {
-              const contextVin = contextVinMatch[0];
-              console.log("[HP-Web] Recherche automatique au démarrage Live pour VIN:", contextVin);
-              searchHpWeb({ vin: contextVin })
-                .then((results) => {
-                  console.log("[HP-Web] Recherche automatique terminée:", results.length, "résultat(s)");
-                  if (results.length && liveAgentState) {
-                    const vehicle = results[0];
-                    liveAgentState.vehicle = [vehicle.make, vehicle.model, vehicle.year, vehicle.engine].filter(Boolean).join(" ");
-                    liveAgentState.evidence.push("Identification HP-Web automatique : " + JSON.stringify(vehicle).slice(0, 5000));
-                    saveLiveAgentState((clientWs as any)._authPhone || "", liveAgentState).catch(() => {});
-                    clientWs.send(JSON.stringify({ type: "agentState", state: liveAgentState }));
-                  }
-                  if (!isClosed && geminiSession) {
-                    const hpContext = JSON.stringify(results).slice(0, 8000);
-                    sendLiveText(geminiSession, "IDENTIFICATION HP-WEB AUTOMATIQUE POUR LE VIN " + contextVin + ": " + hpContext + "\nUtilise ces données comme contexte véhicule confirmé par HP-Web.");
-                  }
-                })
-                .catch((hpErr: any) => {
-                  console.error("[HP-Web] Recherche automatique échouée:", hpErr?.message || hpErr);
-                });
+            // Injecte seulement une identification sourcée, jamais le premier résultat ambigu.
+            const contextVin = findVin(diagnosticContext);
+            if (contextVin && !incomingResume) {
+              void resolveVin(contextVin).then(data => {
+                if (isClosed || !geminiSession) return;
+                const vehicle = data.results[0];
+                if (vehicle && liveAgentState) {
+                  liveAgentState.vehicle = [vehicle.make, vehicle.model, vehicle.year, vehicle.engine].filter(Boolean).join(" ");
+                  liveAgentState.evidence.push(vinEvidence(data));
+                  saveLiveAgentState((clientWs as any)._authPhone || "", liveAgentState).catch(() => {});
+                  clientWs.send(JSON.stringify({ type: "agentState", state: liveAgentState }));
+                }
+                sendLiveText(geminiSession, vinEvidence(data));
+              }).catch(() => console.error("[VIN] Recherche automatique échouée"));
             }
 
             // Send an initial prompt to make the agent speak immediately! (pas après une reprise de session)
