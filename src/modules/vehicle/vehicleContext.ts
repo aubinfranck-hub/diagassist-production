@@ -13,6 +13,8 @@ export interface VehicleContext {
   power?: string;
   transmission?: string;
   retrievedAt: string;
+  /** Lien de consultation stable fourni par la passerelle HP-Web. */
+  catalogUrl?: string;
   technicalData?: Record<string, unknown>;
 }
 

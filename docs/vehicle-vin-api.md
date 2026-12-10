@@ -9,3 +9,6 @@ La recherche par VIN est aussi accessible via la route existante `POST /api/vehi
 - Session, limite de requêtes et protections existantes. Cache mémoire borné (15 minutes), sans journaliser le VIN.
 
 Tests : `node --import tsx --test tests/vinResolver.test.ts`. Avant mise en ligne sur Coolify, comparer le commit déployé, tester la route via une session de test et couvrir au moins un VIN réel autorisé sur chacun des marchés pilotes. Le test vPIC ne suffit pas à valider HP-Web sur le VPS.
+
+### Affichage dans DiagAssist
+Le panneau VIN des onglets Diagnostic et Live utilise cette route sans appeler Gemini. Après correspondance exacte, le gateway autorisé peut fournir `catalogUrl` : un lien HTTPS stable du catalogue français HP-Web, jamais un jeton ou une URL de session. Si le champ est absent, rejeté ou si le résultat est vPIC, le panneau ne propose que la recherche manuelle dans le catalogue. Il ne réplique pas les documents sous licence et ne transmet pas les identifiants HP-Web.

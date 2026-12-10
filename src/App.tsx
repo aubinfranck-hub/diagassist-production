@@ -8,6 +8,7 @@ import {
 import DiagnosticForm from "./components/DiagnosticForm";
 import DiagnosisResultView from "./components/DiagnosisResultView";
 import DiagnosticChat from "./components/DiagnosticChat";
+import VehicleVinCard from "./components/VehicleVinCard";
 import SubscriptionPanel from "./components/SubscriptionPanel";
 import BannerDisplay from "./components/BannerDisplay";
 import IntegratedVoiceController from "./components/IntegratedVoiceController";
@@ -1336,6 +1337,8 @@ export default function App() {
             <main className="w-full max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 lg:py-10">
             {/* Bannières / images flottantes définies par l'admin */}
             <BannerDisplay />
+
+            {!isDriver && (activeTab === "diagnose" || activeTab === "live") && <VehicleVinCard />}
 
             {/* TAB 1: Diagnostic Workspace */}
             {activeTab === "diagnose" && (
