@@ -53,7 +53,7 @@ export function makeVinResolver(
     try {
       const response = await fetchVpic(
         "https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/" + encodeURIComponent(vin) + "?format=json",
-        { signal: AbortSignal.timeout(4500), redirect: "error", headers: { Accept: "application/json" } },
+        { signal: AbortSignal.timeout(6500), redirect: "error", headers: { Accept: "application/json" } },
       );
       if (!response.ok) throw new Error("vPIC unavailable");
       const data = await response.json() as { Results?: Record<string, unknown>[] };

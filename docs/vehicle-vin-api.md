@@ -4,7 +4,7 @@
 La recherche par VIN est aussi accessible via la route existante `POST /api/vehicle/hp-web/search`. Les autres recherches de cette route restent inchangées. Le chat et le Live partagent le même résolveur.
 
 - HP-Web prioritaire si le gateway autorisé est configuré (`HP_WEB_GATEWAY_URL`, `HP_WEB_GATEWAY_API_KEY`) et renvoie une correspondance unique qui contient exactement le VIN demandé. Délai maximal de l’appel : 1,6 seconde.
-- Sinon, appel HTTPS à [NHTSA vPIC](https://vpic.nhtsa.dot.gov/api/) avec le VIN saisi, sans identifiant client ni mot de passe. Délai maximal de l’appel : 4,5 secondes. Couverture principalement nord-américaine ; contrôler les véhicules importés, la génération et les variantes sur documents. Aucun recours à une session navigateur ou à son mot de passe.
+- Sinon, appel HTTPS à [NHTSA vPIC](https://vpic.nhtsa.dot.gov/api/) avec le VIN saisi, sans identifiant client ni mot de passe. Délai maximal de l’appel : 6,5 secondes. Couverture principalement nord-américaine ; contrôler les véhicules importés, la génération et les variantes sur documents. Aucun recours à une session navigateur ou à son mot de passe.
 - `matched` : correspondance exacte HP-Web ; `decoded` : identification de base vPIC ; `partial` / `not_found` : vérification manuelle ; `unavailable` : HTTP 503 ; format invalide : HTTP 400. Ne pas déduire de la seule réponse une référence de clé, une pièce ou un équipement. Un résultat ambigu n’est pas injecté comme véhicule confirmé.
 - Session, limite de requêtes et protections existantes. Cache mémoire borné (15 minutes), sans journaliser le VIN.
 
