@@ -5,10 +5,10 @@ let hpTabId = null;
 
 async function findTab() {
   if (hpTabId != null) {
-    try { const t = await chrome.tabs.get(hpTabId); if (t?.url?.includes("hp-web.in")) return t; } catch {}
+    try { const t = await chrome.tabs.get(hpTabId); if (t?.url && new URL(t.url).origin === "https://fr.hp-web.in") return t; } catch {}
     hpTabId = null;
   }
-  const [existing] = await chrome.tabs.query({ url: "*://*.hp-web.in/*" });
+  const [existing] = await chrome.tabs.query({ url: "https://fr.hp-web.in/*" });
   if (existing) { hpTabId = existing.id; return existing; }
   return null;
 }
@@ -51,6 +51,13 @@ async function snapshotWithRetry(tabId) {
 }
 
 async function run(action, args) {
+  if (action === "licensed-view") {
+    const tab = await findTab();
+    if (!tab?.id) return { ok: false, error: "Ouvrez HP-Web et sélectionnez le véhicule." };
+    const result = await sendToContent(tab.id, "licensed-view", {});
+    if (!result?.view) return { ok: false, error: "La page HP-Web n’est pas encore lisible." };
+    return { ok: true, view: result.view };
+  }
   const tabId = await ensureTab(action === "open");
   if (action === "open" || action === "snapshot") return { ok: true, page: await snapshotWithRetry(tabId) };
   const res = await sendToContent(tabId, action, args);

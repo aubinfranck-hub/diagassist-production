@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import express from "express";
 import { once } from "node:events";
-import { findVin, makeVinResolver, normalizeVin, vinEvidence } from "../src/modules/vehicle/vinResolver";
+import { findVin, makeVinResolver, normalizeVin, safeHpWebCatalogUrl, vinEvidence } from "../src/modules/vehicle/vinResolver";
 import { registerHpWebRoutes } from "../src/modules/vehicle/hpweb.routes";
 
 const vin = "5NPE24AF5FH000000"; // Synthetic fixture. Provider output mocked.
@@ -18,12 +18,20 @@ test("VIN: syntax validation, no truncation or ambiguous pick", () => {
 });
 
 test("unique exact licensed match takes priority and strips raw technical data", async () => {
-  const lookup = makeVinResolver(async () => [{...licensed, technicalData: {privateNotes: "do not copy"}}], async () => {
+  const catalogUrl = "https://fr.hp-web.in/touch/site/layout/modelTypes?modelGroupId=dg_1&makeId=m_2";
+  const lookup = makeVinResolver(async () => [{...licensed, catalogUrl, technicalData: {privateNotes: "do not copy"}}], async () => {
     assert.fail("vPIC should not be called");
   });
   const r = await lookup(vin);
   assert.equal(r.source,"hp_web"); assert.equal(r.status,"matched");
   assert.equal(r.results[0].generation,"LF"); assert.equal(r.results[0].technicalData,undefined);
+  assert.equal(r.results[0].catalogUrl,catalogUrl);
+});
+
+test("HP-Web catalogue link rejects external, credentialed or session-bearing URLs", () => {
+  for (const value of ["http://fr.hp-web.in/touch/site/layout/modelTypes", "https://fr.hp-web.in.evil.example/touch/site/layout/modelTypes", "https://usr:pwd@fr.hp-web.in/touch/site/layout/modelTypes", "https://fr.hp-web.in/touch/site/layout/modelTypes?token=private", "https://fr.hp-web.in/touch/site/layout/modelTypes#secret", "https://fr.hp-web.in/touch/site/layout/modelTypes?makeId=a&makeId=b", "https://fr.hp-web.in/"]) {
+    assert.equal(safeHpWebCatalogUrl(value), undefined);
+  }
 });
 
 test("fall back when HP-Web is down or returns an ambiguous/non-exact match; cache successes and coalesce concurrent requests", async () => {

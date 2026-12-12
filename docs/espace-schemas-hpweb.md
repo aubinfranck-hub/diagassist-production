@@ -1,0 +1,4 @@
+# Espace schémas HP-Web
+- Dans DiagAssist, ouvrez HP-Web → Espace schémas. La fenêtre à côté et le lien d’onglet ouvrent le catalogue HP-Web avec votre propre session. Aucun schéma n’est copié vers le serveur DiagAssist.
+- Sur Chrome/Edge ordinateur, l’extension locale `hpweb-extension` 0.2.0 permet, sur demande, de lister les titres et liens sûrs de la page HP-Web active. Si un document est rendu dans la visionneuse sans lien, consultez-le directement dans cette fenêtre. Sur mobile, le catalogue s’ouvre dans un onglet séparé.
+- Valider en conditions réelles avec un accès HP-Web autorisé : rechercher Hyundai Sonata 2015 ; choisir YF/LF d’après le véhicule et son moteur ; ouvrir un schéma identifiable (par exemple circuit de charge); vérifier que l’autre écran reste ouvert. Ne pas utiliser une variante proche comme preuve.

@@ -27,6 +27,24 @@ function field(value: unknown): string | undefined {
   return cleaned && !/^(not applicable|not available|n\/a|null)$/i.test(cleaned) ? cleaned.slice(0, 100) : undefined;
 }
 
+export function safeHpWebCatalogUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 400) return;
+  try {
+    const url = new URL(value);
+    if (url.origin !== "https://fr.hp-web.in" || url.username || url.password || url.hash) return;
+    if (!/^\/touch\/site\/layout\/[A-Za-z][A-Za-z0-9_-]*$/.test(url.pathname)) return;
+    const allowed = new Set(["makeId", "modelGroupId", "modelTypeId"]);
+    const keys = new Set<string>();
+    for (const [key, value] of url.searchParams) {
+      if (keys.has(key) || !allowed.has(key) || !/^[A-Za-z0-9_-]{1,64}$/.test(value)) return;
+      keys.add(key);
+    }
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export function makeVinResolver(
   hpLookup: (vin: string) => Promise<VehicleContext[]> = vin => searchHpWeb({ vin }, 1600),
   fetchVpic: Fetch = fetch,
@@ -43,6 +61,7 @@ export function makeVinResolver(
           source: "hp_web", make: field(row.make)!, model: field(row.model)!, year: field(row.year),
           generation: field(row.generation), engine: field(row.engine), fuel: field(row.fuel),
           displacement: field(row.displacement), power: field(row.power), transmission: field(row.transmission),
+          catalogUrl: safeHpWebCatalogUrl(row.catalogUrl),
           retrievedAt: new Date().toISOString(),
         }] };
       }
