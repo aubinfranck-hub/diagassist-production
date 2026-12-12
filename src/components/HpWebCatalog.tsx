@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { VehicleContext } from "../modules/vehicle/vehicleContext";
-import { hpDocumentCategories, type CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
+import type { CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
+import { hpDocumentCategories } from "../modules/vehicle/hpwebCategories";
 
 const catalog = "https://fr.hp-web.in/";
 const fields = [

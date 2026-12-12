@@ -1,8 +1,6 @@
 import { safeHpWebCatalogUrl } from "./vinResolver";
 
-export const hpDocumentCategories = [
-  "Schémas électriques", "Procédures", "Valeurs de contrôle", "Emplacement des composants",
-] as const;
+import { hpDocumentCategories } from "./hpwebCategories";
 type Category = typeof hpDocumentCategories[number];
 type DocumentLink = { title: string; category: Category; url: string };
 export type CatalogVehicle = {
