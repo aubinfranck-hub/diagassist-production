@@ -1,4 +1,5 @@
 import type { Express, Request, Response } from "express";
+import { catalogCandidates } from "./hpwebCatalog";
 import { searchHpWeb } from "./hpwebClient";
 import { normalizeVin, resolveVin } from "./vinResolver";
 import type { VehicleSearchQuery } from "./vehicleContext";
@@ -32,8 +33,8 @@ export function registerHpWebRoutes(
         return res.status(400).json({ success: false, message: "Critère de recherche requis." });
       }
 
-      const results = await searchHpWeb(query);
-      return res.json({ success: true, results });
+      const results = await searchHpWeb(query, 9000);
+      return res.json({ success: true, results: catalogCandidates(results) });
     } catch (error: any) {
       console.error("[HP-WEB] Échec de la recherche véhicule");
       return res.status(502).json({

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { VinResolution } from "../modules/vehicle/vinResolver";
+import { HpWebCatalog } from "./HpWebCatalog";
 import type { VehicleContext } from "../modules/vehicle/vehicleContext";
 
 const HP_WEB = "https://fr.hp-web.in/";
@@ -63,6 +64,8 @@ export default function VehicleVinCard() {
   const isHp = result?.status === "matched" && result.source === "hp_web";
   const href = isHp ? vehicle?.catalogUrl : undefined;
   return (
+    <>
+    <HpWebCatalog prefill={vehicle} />
     <section aria-labelledby="vehicle-vin-heading" className="premium-glass-card mb-6 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
       <h2 id="vehicle-vin-heading" className="font-bold">Identifier le véhicule par VIN</h2>
       <p className="mt-1 text-sm text-slate-400">Consultez les données disponibles, sans passer par le chat IA.</p>
@@ -95,5 +98,6 @@ export default function VehicleVinCard() {
         </div>}
       </div>
     </section>
+    </>
   );
 }

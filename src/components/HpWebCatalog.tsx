@@ -1,0 +1,104 @@
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import type { VehicleContext } from "../modules/vehicle/vehicleContext";
+import { hpDocumentCategories, type CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
+
+const catalog = "https://fr.hp-web.in/";
+const fields = [
+  ["make", "Marque", 40, "Hyundai"], ["model", "Modèle", 60, "Sonata"],
+  ["year", "Année", 4, "2015"], ["engine", "Moteur (facultatif)", 60, "2.4 essence"],
+] as const;
+const label = (v: CatalogVehicle) => [v.make, v.model, v.generation, v.year, v.engine, v.displacement, v.fuel].filter(Boolean).join(" · ");
+
+export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
+  const id = useId();
+  const [input, setInput] = useState({ make: "", model: "", year: "", engine: "" });
+  const [rows, setRows] = useState<CatalogVehicle[]>();
+  const [active, setActive] = useState<number>();
+  const [filter, setFilter] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const selected = active === undefined ? undefined : rows?.[active];
+
+  function clear() { setRows(undefined); setActive(undefined); setFilter(""); setError(""); }
+  async function search(event: FormEvent) {
+    event.preventDefault();
+    if (request.current) return;
+    clear();
+    const token = localStorage.getItem("auth_session_token");
+    if (!token) { setError("Reconnectez-vous pour rechercher dans HP-Web."); return; }
+    const controller = new AbortController();
+    request.current = controller;
+    const timer = window.setTimeout(() => controller.abort(), 12000);
+    setBusy(true);
+    try {
+      const res = await fetch("/api/vehicle/hp-web/search", {
+        method: "POST", signal: controller.signal,
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify(input),
+      });
+      if (res.status === 401) { setError("Session expirée. Reconnectez-vous."); return; }
+      if (res.status === 429) { setError("Trop de recherches. Réessayez dans un instant."); return; }
+      if (!res.ok) { setError("Recherche HP-Web indisponible. Vous pouvez ouvrir le catalogue directement."); return; }
+      const data = await res.json() as { results?: CatalogVehicle[] };
+      if (!Array.isArray(data.results)) throw new Error();
+      setRows(data.results);
+    } catch {
+      setError("HP-Web n’a pas répondu. Réessayez ou ouvrez le catalogue directement.");
+    } finally {
+      window.clearTimeout(timer);
+      request.current = null;
+      setBusy(false);
+    }
+  }
+
+  const docs = selected?.documents?.filter(d =>
+    !filter || (d.title + " " + d.category).toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase())) ?? [];
+  return <section aria-labelledby={id + "-title"} className="premium-glass-card mb-6 space-y-3 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
+    <h2 id={id + "-title"} className="font-bold">HP-Web · Documentation technique</h2>
+    <p className="text-sm text-slate-300">Recherchez sans VIN, confirmez la variante, puis consultez les documents signalés par le catalogue.</p>
+    <form onSubmit={search} className="grid gap-2 sm:grid-cols-2">
+      {fields.map(([key, title, length, example]) => <label key={key} className="grid gap-1 text-sm">{title}
+        <input value={input[key]} maxLength={length} required={key !== "engine"} disabled={busy}
+          inputMode={key === "year" ? "numeric" : "text"} pattern={key === "year" ? "(19[5-9][0-9]|20[0-9]{2})" : undefined}
+          placeholder={example} onChange={e => { setInput({ ...input, [key]: e.target.value }); clear(); }}
+          className="w-full rounded-xl border border-slate-600 bg-slate-900 px-3 py-2" />
+      </label>)}
+      <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+        <button disabled={busy} className="rounded-xl bg-red-700 px-4 py-2 font-semibold disabled:opacity-60">{busy ? "Recherche…" : "Rechercher dans HP-Web"}</button>
+        {prefill && <button type="button" disabled={busy} className="text-sm underline" onClick={() => {
+          setInput({ make: prefill.make, model: prefill.model, year: String(prefill.year ?? ""), engine: prefill.engine || [prefill.displacement, prefill.fuel].filter(Boolean).join(" ") });
+          clear();
+        }}>Reprendre les infos du VIN</button>}
+      </div>
+    </form>
+    <a href={catalog} target="_blank" rel="noopener noreferrer" className="inline-block text-sm text-red-300 underline">Ouvrir le catalogue HP-Web avec mon accès</a>
+    <div aria-live="polite">
+      {error && <p className="text-sm text-red-300">{error}</p>}
+      {rows?.length === 0 && <p className="text-sm">Aucune variante renvoyée. Vérifiez les critères ou retirez le filtre moteur.</p>}
+    </div>
+    {!!rows?.length && <label className="grid gap-1 text-sm">Confirmer la variante dans le catalogue
+      <select value={active ?? ""} onChange={e => { setActive(e.target.value === "" ? undefined : Number(e.target.value)); setFilter(""); }}
+        className="w-full rounded-xl border border-slate-600 bg-slate-900 px-3 py-2">
+        <option value="">Choisissez la version correspondant au véhicule</option>
+        {rows.map((v, i) => <option key={i} value={i}>{label(v)}</option>)}
+      </select>
+    </label>}
+    {selected && <div className="space-y-3 rounded-xl border border-white/10 p-3">
+      <h3 className="font-semibold">{label(selected)}</h3>
+      <p className="text-sm">Rubriques à rechercher : {hpDocumentCategories.join(" · ")}</p>
+      {selected.documents?.length ? <>
+        <label className="grid gap-1 text-sm">Rechercher parmi les documents signalés
+          <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Ex. schéma électrique" maxLength={80}
+            className="rounded-xl border border-slate-600 bg-slate-900 px-3 py-2" />
+        </label>
+        {docs.length ? <ul className="space-y-2 text-sm">{docs.map(d =>
+          <li key={d.url}><a href={d.url} target="_blank" rel="noopener noreferrer" className="text-red-300 underline">{d.title}</a>
+          <span className="text-slate-300"> · {d.category}</span></li>)}</ul> :
+          <p className="text-sm text-slate-300">Aucun document signalé ne correspond au filtre.</p>}
+      </> : <p className="text-sm text-slate-300">La passerelle n’a fourni aucun lien de document pour cette variante. Consultez la rubrique dans HP-Web avec votre accès.</p>}
+      {selected.catalogUrl && <a href={selected.catalogUrl} target="_blank" rel="noopener noreferrer" className="inline-block text-sm text-red-300 underline">Ouvrir cette variante dans HP-Web</a>}
+    </div>}
+  </section>;
+}
