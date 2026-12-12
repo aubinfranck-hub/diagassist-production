@@ -3,7 +3,7 @@ import type { VehicleContext } from "../modules/vehicle/vehicleContext";
 import type { CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
 import { hpDocumentCategories } from "../modules/vehicle/hpwebCategories";
 
-const catalog = "https://fr.hp-web.in/";
+import HpWebViewer from "./HpWebViewer";
 const fields = [
   ["make", "Marque", 40, "Hyundai"], ["model", "Modèle", 60, "Sonata"],
   ["year", "Année", 4, "2015"], ["engine", "Moteur (facultatif)", 60, "2.4 essence"],
@@ -74,7 +74,7 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         }}>Reprendre les infos du VIN</button>}
       </div>
     </form>
-    <a href={catalog} target="_blank" rel="noopener noreferrer" className="inline-block text-sm text-red-300 underline">Ouvrir le catalogue HP-Web avec mon accès</a>
+    <HpWebViewer catalogUrl={selected?.catalogUrl} />
     <div aria-live="polite">
       {error && <p className="text-sm text-red-300">{error}</p>}
       {rows?.length === 0 && <p className="text-sm">Aucune variante renvoyée. Vérifiez les critères ou retirez le filtre moteur.</p>}

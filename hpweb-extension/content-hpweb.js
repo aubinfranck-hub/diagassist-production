@@ -31,6 +31,30 @@
     };
   }
 
+  // Read-only, browser-local list. Never return credentials, page body or binary diagrams.
+  function licensedView() {
+    if (document.querySelector("input[type=password]")) return { loginRequired: true, documents: [] };
+    const seen = new Set();
+    const documents = [];
+    for (const anchor of document.querySelectorAll("a[href]")) {
+      if (!vis(anchor)) continue;
+      const title = label(anchor);
+      if (!/(sch[ée]ma|wiring|circuit|[ée]lectri|proc[ée]dure|repair|couples? de serrage|valeurs? de contr[oô]le|emplacement|components? location|manuel|technical)/i.test(title)) continue;
+      let url;
+      try { url = new URL(anchor.getAttribute("href"), location.href); } catch { continue; }
+      if (url.origin !== "https://fr.hp-web.in" || url.username || url.password || url.hash ||
+          url.href.length > 400 || !/^\/touch\/site\/layout\/[A-Za-z][A-Za-z0-9_-]*$/.test(url.pathname)) continue;
+      const allowed = new Set(["makeId", "modelGroupId", "modelTypeId", "documentId", "sectionId", "categoryId", "systemId"]);
+      const params = [...url.searchParams];
+      if (params.some(([k,v]) => !allowed.has(k) || !/^[A-Za-z0-9_-]{1,64}$/.test(v)) ||
+          new Set(params.map(([key]) => key)).size !== params.length || url.href === location.href || seen.has(url.href)) continue;
+      seen.add(url.href);
+      documents.push({ title, url: url.href });
+      if (documents.length >= 25) break;
+    }
+    return {loginRequired:false,documents};
+  }
+
   const byRef = (ref) => document.querySelector(`[data-dx="${Number(ref)}"]`);
 
   function setValue(el, value) {
@@ -43,6 +67,7 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.target !== "hpweb-content") return;
     try {
+      if (msg.action === "licensed-view") return sendResponse({ ok: true, view: licensedView() });
       if (msg.action === "snapshot") return sendResponse({ ok: true, page: snapshot() });
       const el = byRef(msg.args?.ref);
       if (msg.action !== "back" && !el) return sendResponse({ ok: false, error: "Élément introuvable : relire la page" });
