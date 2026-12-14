@@ -31,10 +31,10 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
   const selected = active === undefined ? undefined : rows?.[active];
 
   function clear() { setRows(undefined); setNativeUrl(undefined); setActive(undefined); setFilter(""); setCategory(shortcut?.category || ""); setError(""); }
-  async function search(event: FormEvent) {
-    event.preventDefault();
+  async function search(question = shortcut) {
     if (request.current) return;
     clear();
+    setCategory(question?.category || "");
     const native = officialHpWebFallback(input);
     setNativeUrl(native.catalogUrl);
     function showNative() {
@@ -43,8 +43,6 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         ? "Lien déjà vérifié dans HP-Web. Confirmez la variante et l’équipement avant d’ouvrir le schéma."
         : "Continuez dans le catalogue HP-Web avec votre accès : choisissez le moteur et l’équipement exacts.");
     }
-    // Pre-validated links are immediately available without a remote catalogue lookup.
-    if (native.variants.length) { showNative(); return; }
     const token = localStorage.getItem("auth_session_token");
     if (!token) { setError("Reconnectez-vous pour rechercher dans HP-Web."); return; }
     const controller = new AbortController();
@@ -73,6 +71,8 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
     }
   }
 
+  const form = useRef<HTMLFormElement>(null);
+  function submit(event: FormEvent) { event.preventDefault(); void search(); }
   const docs = filterHpWebDocuments(selected?.documents ?? [], filter, category);
   return <section aria-labelledby={id + "-title"} className="premium-glass-card mb-6 space-y-3 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
     <h2 id={id + "-title"} className="font-bold">HP-Web · Documentation technique</h2>
@@ -82,7 +82,7 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         className="inline-flex min-h-11 items-center rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold !text-white">Ouvrir le catalogue HP-Web</a>
       <p className="text-sm text-slate-300">Sur téléphone, le catalogue et les schémas s’ouvrent dans un autre onglet. Le Garage reste ouvert. Un accès HP-Web est requis.</p>
     </div>
-    <form onSubmit={search} className="grid gap-2 sm:grid-cols-2">
+    <form ref={form} onSubmit={submit} className="grid gap-2 sm:grid-cols-2">
       {fields.map(([key, title, length, example]) => <label key={key} className="grid gap-1 text-sm">{title}
         <input value={input[key]} maxLength={length} required={key !== "engine"} disabled={busy}
           inputMode={key === "year" ? "numeric" : "text"} pattern={key === "year" ? "(19[5-9][0-9]|20[0-9]{2})" : undefined}
@@ -97,19 +97,22 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         }}>Reprendre les infos du VIN</button>}
       </div>
     </form>
-    <HpWebBrowserCatalog fields={input} />
     <section aria-label="Questions rapides" className="space-y-3 rounded-xl border border-slate-700 bg-slate-950 p-3">
       <h3 className="font-semibold">Questions rapides</h3>
       <p className="text-sm text-slate-300">Choisissez ce que vous voulez trouver. Les liens affichés dépendent du véhicule sélectionné.</p>
       <div className="flex flex-wrap gap-2">
         {hpWebQuestions.map(item => <button type="button" key={item.category} aria-pressed={shortcut?.category === item.category}
           className="rounded-lg border border-slate-600 px-3 py-2 text-left text-sm aria-pressed:border-red-400 aria-pressed:bg-red-900/40"
-          onClick={() => { setShortcut(item); setCategory(item.category); setFilter(""); }}>{item.question}</button>)}
+          disabled={busy} onClick={() => {
+            setShortcut(item); setCategory(item.category); setFilter("");
+            if (!rows?.length && form.current?.reportValidity()) void search(item);
+          }}>{item.question}</button>)}
       </div>
       {shortcut && <p role="status" className="text-sm text-slate-200">
         Chemin dans HP-Web : {shortcut.path}. {!selected && "Sélectionnez d’abord le véhicule dans la recherche ou dans le catalogue HP-Web."}
       </p>}
     </section>
+    <HpWebBrowserCatalog key={JSON.stringify(input)} fields={input} question={shortcut} />
     <div aria-live="polite">
       {error && <p className="text-sm text-red-300">{error}</p>}
       {rows?.length === 0 && <p className="text-sm">Aucune variante renvoyée. Vérifiez les critères ou retirez le filtre moteur.</p>}
