@@ -1,10 +1,37 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { filterHpWebDocuments, licensedHpWebLinks } from "../modules/vehicle/hpwebDocuments";
 
 type Link = { title: string; url: string };
+const favoriteKey = "diagassist.hpweb.document-links.v1";
 const home = "https://fr.hp-web.in/";
 export default function HpWebViewer({catalogUrl}: {catalogUrl?: string}) {
   const [query, setQuery] = useState("");
+  const [bookmarks, setBookmarks] = useState<Link[]>(() => {
+    try { return licensedHpWebLinks(JSON.parse(localStorage.getItem(favoriteKey) || "[]")); } catch { return []; }
+  });
+  const [savedFilter, setSavedFilter] = useState("");
+  const [savedMessage, setSavedMessage] = useState("");
+  const [linkTitle, setLinkTitle] = useState("");
+  const [linkUrl, setLinkUrl] = useState("");
+  function updateBookmarks(next: Link[]) {
+    setBookmarks(next);
+    try { localStorage.setItem(favoriteKey, JSON.stringify(next)); return true; }
+    catch { return false; }
+  }
+  function saveDocument(title: string, url: string) {
+    const [item] = licensedHpWebLinks([{ title, url: url.trim() }]);
+    if (!item) { setSavedMessage("Utilisez le lien de la page du document ouverte dans HP-Web, sans lien de connexion ni jeton."); return false; }
+    if (bookmarks.length >= 25 && !bookmarks.some(d => d.url === item.url)) {
+      setSavedMessage("La liste contient 25 documents. Retirez un ancien lien avant d’en ajouter un."); return false;
+    }
+    const persisted = updateBookmarks([item, ...bookmarks.filter(d => d.url !== item.url)]);
+    setSavedMessage(persisted ? "Lien enregistré sur cet appareil. Le document reste dans HP-Web." : "Lien gardé pour cette page uniquement : le stockage du navigateur est indisponible.");
+    return true;
+  }
+  function addDocument(event: FormEvent) {
+    event.preventDefault();
+    if (saveDocument(linkTitle, linkUrl)) { setLinkTitle(""); setLinkUrl(""); }
+  }
   const [docs, setDocs] = useState<Link[]>([]);
   const [status, setStatus] = useState("");
   const [connected, setConnected] = useState(false);
@@ -75,7 +102,33 @@ export default function HpWebViewer({catalogUrl}: {catalogUrl?: string}) {
           <input className="rounded-lg border border-slate-600 bg-slate-900 p-2" value={query} maxLength={80} onChange={e => setQuery(e.target.value)} />
         </label>}
         {docs.length > 0 && !visible.length && <p className="text-sm">Aucun lien ne correspond au filtre.</p>}
-        <ul className="space-y-2 text-sm">{visible.map(d=><li key={d.url}><a className="text-red-200 underline" href={d.url} target="_blank" rel="noopener noreferrer">{d.title}</a></li>)}</ul>
+        <ul className="space-y-2 text-sm">{visible.map(d=><li key={d.url} className="flex flex-wrap items-center gap-2"><a className="text-red-200 underline" href={d.url} target="_blank" rel="noopener noreferrer">{d.title}</a>
+          <button type="button" className="rounded border border-slate-600 p-1" onClick={() => saveDocument(d.title, d.url)}>Garder ce lien</button>
+        </li>)}</ul>
       </div>
+      <section aria-label="Mes schémas et documents" className="space-y-3 rounded-xl border border-slate-700 p-3">
+        <h3 className="font-semibold">Mes schémas et documents</h3>
+        <p className="text-sm text-slate-300">Ouvrez un document dans HP-Web, puis copiez son adresse ici pour le retrouver depuis le Garage, même sans extension. Indiquez le véhicule et la variante dans le nom.</p>
+        <form onSubmit={addDocument} className="grid gap-2 text-sm">
+          <label className="grid gap-1">Nom du véhicule et du document
+            <input required value={linkTitle} maxLength={100} onChange={e => setLinkTitle(e.target.value)} placeholder="Sonata LF G4KJ · Phare gauche" className="min-w-0 rounded-lg border border-slate-600 bg-slate-900 p-2"/>
+          </label>
+          <label className="grid gap-1">Adresse du document HP-Web
+            <input required type="url" autoComplete="off" spellCheck={false} value={linkUrl} maxLength={400} onChange={e => setLinkUrl(e.target.value)} className="min-w-0 rounded-lg border border-slate-600 bg-slate-900 p-2"/>
+          </label>
+          <button type="submit" className="w-fit rounded-lg bg-red-700 px-3 py-2">Enregistrer le lien</button>
+        </form>
+        <p aria-live="polite" className="text-sm">{savedMessage}</p>
+        {!!bookmarks.length && <label className="grid gap-1 text-sm">Filtrer mes documents
+          <input maxLength={80} value={savedFilter} onChange={e => setSavedFilter(e.target.value)} className="rounded-lg border border-slate-600 bg-slate-900 p-2" />
+        </label>}
+        <ul className="space-y-2 text-sm">{filterHpWebDocuments(bookmarks, savedFilter).map(d =>
+          <li key={d.url} className="flex flex-wrap items-center gap-2">
+            <a className="text-red-200 underline" href={d.url} target="_blank" rel="noopener noreferrer">{d.title}</a>
+            <button type="button" aria-label={"Retirer " + d.title} className="rounded border border-slate-600 p-1" onClick={() => {
+              updateBookmarks(bookmarks.filter(link => link.url !== d.url)); setSavedMessage("Lien retiré de la liste.");
+            }}>Retirer</button>
+          </li>)}</ul>
+      </section>
   </section>;
 }
