@@ -4,6 +4,8 @@ import type { CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
 import { filterHpWebDocuments } from "../modules/vehicle/hpwebDocuments";
 import { hpDocumentCategories, hpWebQuestions } from "../modules/vehicle/hpwebCategories";
 
+import { officialHpWebFallback, verifiedHpWebDemo } from "../modules/vehicle/hpwebVerified";
+
 import HpWebViewer from "./HpWebViewer";
 const fields = [
   ["make", "Marque", 40, "Hyundai"], ["model", "Modèle", 60, "Sonata"],
@@ -20,16 +22,27 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
   const [category, setCategory] = useState("");
   const [shortcut, setShortcut] = useState<(typeof hpWebQuestions)[number]>();
   const [error, setError] = useState("");
+  const [nativeUrl, setNativeUrl] = useState<string>();
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const selected = active === undefined ? undefined : rows?.[active];
 
-  function clear() { setRows(undefined); setActive(undefined); setFilter(""); setCategory(shortcut?.category || ""); setError(""); }
+  function clear() { setRows(undefined); setNativeUrl(undefined); setActive(undefined); setFilter(""); setCategory(shortcut?.category || ""); setError(""); }
   async function search(event: FormEvent) {
     event.preventDefault();
     if (request.current) return;
     clear();
+    const native = officialHpWebFallback(input);
+    setNativeUrl(native.catalogUrl);
+    function showNative() {
+      if (native.variants.length) setRows(native.variants);
+      setError(native.variants.length
+        ? "Lien déjà vérifié dans HP-Web. Confirmez la variante et l’équipement avant d’ouvrir le schéma."
+        : "Continuez dans le catalogue HP-Web avec votre accès : choisissez le moteur et l’équipement exacts.");
+    }
+    // Pre-validated links are immediately available without a remote catalogue lookup.
+    if (native.variants.length) { showNative(); return; }
     const token = localStorage.getItem("auth_session_token");
     if (!token) { setError("Reconnectez-vous pour rechercher dans HP-Web."); return; }
     const controller = new AbortController();
@@ -44,12 +57,13 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
       });
       if (res.status === 401) { setError("Session expirée. Reconnectez-vous."); return; }
       if (res.status === 429) { setError("Trop de recherches. Réessayez dans un instant."); return; }
-      if (!res.ok) { setError("Recherche HP-Web indisponible. Vous pouvez ouvrir le catalogue directement."); return; }
+      if (!res.ok) { showNative(); return; }
       const data = await res.json() as { results?: CatalogVehicle[] };
       if (!Array.isArray(data.results)) throw new Error();
-      setRows(data.results);
+      if (!data.results.length && native.catalogUrl) showNative();
+      else setRows(data.results);
     } catch {
-      setError("HP-Web n’a pas répondu. Réessayez ou ouvrez le catalogue directement.");
+      if (!controller.signal.aborted || request.current === controller) showNative();
     } finally {
       window.clearTimeout(timer);
       request.current = null;
@@ -118,8 +132,13 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
           <span className="text-slate-300"> · {d.category}</span></li>)}</ul> :
           <p className="text-sm text-slate-300">Aucun document signalé ne correspond au filtre.</p>}
       </> : <p className="text-sm text-slate-300">La passerelle n’a fourni aucun lien de document pour cette variante. Consultez la rubrique dans HP-Web avec votre accès.</p>}
-      {selected.catalogUrl && <a href={selected.catalogUrl} target="_blank" rel="noopener noreferrer" className="inline-block text-sm text-red-300 underline">Ouvrir cette variante dans HP-Web</a>}
+      {selected.catalogUrl && <a href={selected.catalogUrl} target="_blank" rel="noopener noreferrer" className="inline-block text-sm text-red-300 underline">Ouvrir le catalogue du véhicule dans HP-Web</a>}
     </div>}
-    <HpWebViewer key={selected?.catalogUrl || label(selected ?? {make:"",model:""})} catalogUrl={selected?.catalogUrl} />
+    <HpWebViewer key={selected?.catalogUrl || label(selected ?? {make:"",model:""})} catalogUrl={selected?.catalogUrl || nativeUrl} />
+    <details className="rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm">
+      <summary className="cursor-pointer font-semibold">Tester un vrai schéma HP-Web</summary>
+      <p className="my-2">{verifiedHpWebDemo.vehicle} · {verifiedHpWebDemo.title}. Exemple de test, pas une identification de votre véhicule. Votre accès HP-Web est requis.</p>
+      <a href={verifiedHpWebDemo.url} target="_blank" rel="noopener noreferrer" className="text-red-200 underline">Ouvrir le schéma d’exemple dans HP-Web</a>
+    </details>
   </section>;
 }
