@@ -10,13 +10,13 @@ const fields: [keyof VehicleContext, string][] = [
 ];
 const messages: Partial<Record<VinResolution["status"], string>> = {
   matched: "Véhicule confirmé par HP-Web. L’ouverture du catalogue requiert votre propre accès.",
-  decoded: "Identification de base vPIC. Aucune fiche HP-Web n’est confirmée pour ce VIN.",
+  decoded: "Identification de base vPIC. Confirmez la version et l’équipement sur le véhicule.",
   partial: "Identification partielle. Vérifiez le VIN et la carte grise.",
   not_found: "Véhicule non identifié. Vérifiez le VIN et la carte grise.",
   unavailable: "Recherche momentanément indisponible. Réessayez.",
 };
 
-export default function VehicleVinCard({ catalog = false }: { catalog?: boolean }) {
+export default function VehicleVinCard({ hpWebAccount }: { hpWebAccount?: string }) {
   const id = useId();
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
@@ -91,15 +91,15 @@ export default function VehicleVinCard({ catalog = false }: { catalog?: boolean 
             </dl>
           </>}
           <p className="text-sm text-slate-300">{messages[result.status] ?? "Résultat inconnu."}</p>
-          {vehicle && <a href={href || HP_WEB} target="_blank" rel="noreferrer noopener" className="inline-block text-sm font-semibold text-red-300 underline">
+          {hpWebAccount && vehicle && <a href={href || HP_WEB} target="_blank" rel="noreferrer noopener" className="inline-block text-sm font-semibold text-red-300 underline">
             {href ? "Ouvrir la fiche HP-Web" : "Ouvrir le catalogue HP-Web (recherche manuelle)"}
           </a>}
         </div>}
       </div>
     </section>
   );
-  return catalog ? <>
-    <HpWebCatalog prefill={vehicle} />
+  return hpWebAccount ? <>
+    <HpWebCatalog prefill={vehicle} account={hpWebAccount} />
     <details className="rounded-2xl bg-slate-950 text-slate-100"><summary className="cursor-pointer px-4 py-3 font-semibold">Identifier le véhicule par VIN (facultatif)</summary>{vinForm}</details>
   </> : vinForm;
 }

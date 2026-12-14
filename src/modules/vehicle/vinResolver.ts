@@ -126,6 +126,7 @@ export function makeVinResolver(
 }
 
 export const resolveVin = makeVinResolver();
+export const resolvePublicVin = makeVinResolver(async () => []);
 
 export function vinEvidence(data: VinResolution): string {
   const v = data.results[0];

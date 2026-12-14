@@ -1,21 +1,26 @@
-import type { Express, Request, Response } from "express";
+import type { Express, Request, RequestHandler } from "express";
 import { catalogCandidates } from "./hpwebCatalog";
 import { searchHpWeb } from "./hpwebClient";
-import { normalizeVin, resolveVin } from "./vinResolver";
+import { normalizeVin, resolveVin, resolvePublicVin } from "./vinResolver";
 import type { VehicleSearchQuery } from "./vehicleContext";
 
 export function registerHpWebRoutes(
   app: Express,
-  requireAuth: (req: Request, res: Response, next: () => void) => void,
+  requireAuth: RequestHandler,
+  isAdminSession: (req: Request) => boolean,
 ): void {
   app.post(["/api/vehicle/vin", "/api/vehicle/hp-web/search"], requireAuth, async (req: any, res: any) => {
+    const isHpWebRoute = req.path === "/api/vehicle/hp-web/search";
+    res.set("Cache-Control", "no-store");
+    if (isHpWebRoute && !isAdminSession(req)) {
+      return res.status(403).json({ success: false, message: "Documentation HP-Web réservée aux administrateurs." });
+    }
     try {
       const body = req.body || {};
-      res.set("Cache-Control", "no-store");
       if (req.path === "/api/vehicle/vin" || (body.vin !== undefined && body.vin !== "")) {
         const vin = normalizeVin(body.vin);
         if (!vin) return res.status(400).json({ success: false, status: "invalid", results: [], message: "VIN invalide : 17 caractères, sans I, O ni Q." });
-        const data = await resolveVin(vin);
+        const data = await (isHpWebRoute ? resolveVin : resolvePublicVin)(vin);
         const unavailable = data.status === "unavailable";
         return res.status(unavailable ? 503 : 200).json({ success: !unavailable, ...data });
       }

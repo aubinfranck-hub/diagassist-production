@@ -273,7 +273,11 @@ export default function App() {
   // Échéance réelle du forfait, fournie par le serveur (source de vérité — voir /api/user/status)
   const [planExpiresAt, setPlanExpiresAt] = useState<number | null>(null);
   // Compte administrateur ou non — l'onglet Admin n'est visible que si true (renvoyé par le serveur)
-  const [isAdminAccount, setIsAdminAccount] = useState(false);
+  const [verifiedRole, setVerifiedRole] = useState<{ phone: string; token: string; admin: boolean }>();
+  const activeToken = loggedInUser ? localStorage.getItem("auth_session_token") : null;
+  const roleKnown = !!activeToken && verifiedRole?.phone === loggedInUser && verifiedRole?.token === activeToken;
+  const isAdminAccount = roleKnown && verifiedRole.admin;
+  const hpWebBlocked = activeTab === "hpweb" && roleKnown && !isAdminAccount;
   // Automobiliste : n'affiche que l'assistance (l'admin garde tous ses accès)
   const isDriver = userMode === "driver" && !isAdminAccount;
   // Changement de mode depuis le profil / menu compte
@@ -344,8 +348,10 @@ export default function App() {
 
   // Un automobiliste reste toujours sur l'assistance (aucun écran professionnel).
   useEffect(() => {
+    if (activeTab === "hpweb" && !roleKnown) return;
+    if (hpWebBlocked) { setActiveTab(isDriver ? "assistance" : "diagnose"); return; }
     if (isDriver && activeTab !== "assistance" && activeTab !== "diagnose") setActiveTab("assistance");
-  }, [isDriver, activeTab]);
+  }, [isDriver, activeTab, roleKnown, hpWebBlocked]);
 
   // Load and Save user status from server as source of truth.
   // BUG CORRIGÉ : avant, ce statut n'était récupéré qu'une seule fois à la connexion.
@@ -355,6 +361,7 @@ export default function App() {
   useEffect(() => {
     if (!loggedInUser) return;
 
+    let disposed = false;
     const syncStatus = () => {
       const token = localStorage.getItem("auth_session_token");
       if (!token) return;
@@ -364,6 +371,7 @@ export default function App() {
         }
       })
       .then(res => {
+        if (disposed || token !== localStorage.getItem("auth_session_token")) return;
         if (res.status === 401) {
           // Session invalidée : soit expirée, soit déconnectée par une nouvelle connexion
           // sur un autre appareil (règle de session unique pour les comptes non-admin).
@@ -376,11 +384,11 @@ export default function App() {
         return res.json();
       })
       .then(data => {
-        if (data && data.success) {
+        if (!disposed && token === localStorage.getItem("auth_session_token") && data?.success) {
           setCurrentPlan(data.plan);
           localStorage.setItem(`plan_${loggedInUser}`, data.plan);
           setPlanExpiresAt(typeof data.expiresAt === "number" ? data.expiresAt : null);
-          setIsAdminAccount(Boolean(data.isAdmin));
+          setVerifiedRole({ phone: loggedInUser, token, admin: data.isAdmin === true });
         }
       })
       .catch(err => {
@@ -390,7 +398,7 @@ export default function App() {
 
     syncStatus();
     const statusInterval = setInterval(syncStatus, 60 * 1000); // resynchronise toutes les 60s
-    return () => clearInterval(statusInterval);
+    return () => { disposed = true; clearInterval(statusInterval); };
   }, [loggedInUser]);
 
   // Signale la position au serveur pour le tableau de bord admin : position précise (GPS
@@ -864,11 +872,11 @@ export default function App() {
                   {activeTab === "diagnose" && <div className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />}
                 </button>
 
-                <button type="button" aria-current={activeTab === "hpweb" ? "page" : undefined}
+                {isAdminAccount && <button type="button" aria-current={activeTab === "hpweb" ? "page" : undefined}
                   onClick={() => { setActiveTab("hpweb"); window.scrollTo({ top: 0 }); }}
                   className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-xs font-bold uppercase ${activeTab === "hpweb" ? "bg-red-600 text-white" : "text-slate-400 hover:text-white"}`}>
                   <FileText className="h-4 w-4" /> HP-Web
-                </button>
+                </button>}
 
                 <button
                   onClick={() => {
@@ -1344,21 +1352,22 @@ export default function App() {
             {/* Bannières / images flottantes définies par l'admin */}
             <BannerDisplay />
 
-            {!isDriver && activeTab === "diagnose" && <div className="mb-5 space-y-2"><button type="button"
+            {isAdminAccount && activeTab === "diagnose" && <div className="mb-5 space-y-2"><button type="button"
               onClick={() => { setActiveTab("hpweb"); window.scrollTo({ top: 0 }); }}
               className="flex w-full items-center justify-between gap-3 rounded-2xl border border-red-500/40 bg-slate-950 px-4 py-4 text-left text-white">
               <span><span className="block font-bold">Ouvrir HP-Web</span><span className="block text-sm text-slate-300">Schémas, procédures et données techniques</span></span>
               <ChevronRight aria-hidden="true" />
             </button><a href="/?tab=hpweb" target="_blank" rel="noopener noreferrer" className="inline-block px-1 text-sm text-red-300 underline">Ouvrir HP-Web dans un écran à côté</a></div>}
             {!isDriver && (activeTab === "diagnose" || activeTab === "live") && <VehicleVinCard />}
-            {!isDriver && (activeTab === "hpweb" || activeTab === "diagnose" || activeTab === "live") &&
+            {activeTab === "hpweb" && !roleKnown && <p role="status" className="text-sm text-slate-300">Vérification de la session…</p>}
+            {isAdminAccount && (activeTab === "hpweb" || activeTab === "diagnose" || activeTab === "live") &&
               <div hidden={activeTab !== "hpweb"} className="space-y-5 pb-24 print:hidden">
                 <header className="rounded-2xl border border-white/10 bg-slate-950 px-5 py-5 text-white">
                   <button type="button" onClick={() => { setActiveTab("diagnose"); window.scrollTo({ top: 0 }); }} className="mb-3 text-sm text-slate-300 underline">Retour à l’Atelier</button>
                   <h1 className="text-3xl font-black">HP-Web</h1>
                   <p className="mt-2 text-sm text-slate-300">Identifiez le véhicule et ouvrez sa documentation technique avec votre accès HP-Web. Le VIN est facultatif.</p>
                 </header>
-                <VehicleVinCard catalog />
+                <VehicleVinCard hpWebAccount={verifiedRole.phone} key={verifiedRole.phone} />
               </div>}
 
             {/* TAB 1: Diagnostic Workspace */}
