@@ -8,6 +8,7 @@ import { officialHpWebFallback, verifiedHpWebDemo } from "../modules/vehicle/hpw
 
 import { HpWebBrowserCatalog } from "./HpWebBrowserCatalog";
 import HpWebViewer from "./HpWebViewer";
+const officialCars = "https://fr.hp-web.in/touch/site/layout/makesOverview";
 const fields = [
   ["make", "Marque", 40, "Hyundai"], ["model", "Modèle", 60, "Sonata"],
   ["year", "Année", 4, "2015"], ["engine", "Moteur (facultatif)", 60, "2.4 essence"],
@@ -64,7 +65,7 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
       if (!data.results.length && native.catalogUrl) showNative();
       else setRows(data.results);
     } catch {
-      if (!controller.signal.aborted || request.current === controller) showNative();
+      showNative();
     } finally {
       window.clearTimeout(timer);
       request.current = null;
@@ -75,7 +76,12 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
   const docs = filterHpWebDocuments(selected?.documents ?? [], filter, category);
   return <section aria-labelledby={id + "-title"} className="premium-glass-card mb-6 space-y-3 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
     <h2 id={id + "-title"} className="font-bold">HP-Web · Documentation technique</h2>
-    <p className="text-sm text-slate-300">Recherchez sans VIN, confirmez la variante, puis consultez les documents signalés par le catalogue.</p>
+    <p className="text-sm text-slate-300">Trouvez des schémas, procédures et valeurs de contrôle par modèle, année et moteur, sans VIN obligatoire.</p>
+    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-red-600/40 bg-slate-950 p-3">
+      <a href={selected?.catalogUrl || nativeUrl || officialCars} target="_blank" rel="noopener noreferrer"
+        className="inline-flex min-h-11 items-center rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold !text-white">Ouvrir le catalogue HP-Web</a>
+      <p className="text-sm text-slate-300">Sur téléphone, le catalogue et les schémas s’ouvrent dans un autre onglet. Le Garage reste ouvert. Un accès HP-Web est requis.</p>
+    </div>
     <form onSubmit={search} className="grid gap-2 sm:grid-cols-2">
       {fields.map(([key, title, length, example]) => <label key={key} className="grid gap-1 text-sm">{title}
         <input value={input[key]} maxLength={length} required={key !== "engine"} disabled={busy}
