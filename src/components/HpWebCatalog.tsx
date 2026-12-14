@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { VehicleContext } from "../modules/vehicle/vehicleContext";
 import type { CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
 import { filterHpWebDocuments } from "../modules/vehicle/hpwebDocuments";
-import { hpDocumentCategories } from "../modules/vehicle/hpwebCategories";
+import { hpDocumentCategories, hpWebQuestions } from "../modules/vehicle/hpwebCategories";
 
 import HpWebViewer from "./HpWebViewer";
 const fields = [
@@ -18,13 +18,14 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
   const [active, setActive] = useState<number>();
   const [filter, setFilter] = useState("");
   const [category, setCategory] = useState("");
+  const [shortcut, setShortcut] = useState<(typeof hpWebQuestions)[number]>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const selected = active === undefined ? undefined : rows?.[active];
 
-  function clear() { setRows(undefined); setActive(undefined); setFilter(""); setCategory(""); setError(""); }
+  function clear() { setRows(undefined); setActive(undefined); setFilter(""); setCategory(shortcut?.category || ""); setError(""); }
   async function search(event: FormEvent) {
     event.preventDefault();
     if (request.current) return;
@@ -75,12 +76,24 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         }}>Reprendre les infos du VIN</button>}
       </div>
     </form>
+    <section aria-label="Questions rapides" className="space-y-3 rounded-xl border border-slate-700 bg-slate-950 p-3">
+      <h3 className="font-semibold">Questions rapides</h3>
+      <p className="text-sm text-slate-300">Choisissez ce que vous voulez trouver. Les liens affichés dépendent du véhicule sélectionné.</p>
+      <div className="flex flex-wrap gap-2">
+        {hpWebQuestions.map(item => <button type="button" key={item.category} aria-pressed={shortcut?.category === item.category}
+          className="rounded-lg border border-slate-600 px-3 py-2 text-left text-sm aria-pressed:border-red-400 aria-pressed:bg-red-900/40"
+          onClick={() => { setShortcut(item); setCategory(item.category); setFilter(""); }}>{item.question}</button>)}
+      </div>
+      {shortcut && <p role="status" className="text-sm text-slate-200">
+        Chemin dans HP-Web : {shortcut.path}. {!selected && "Sélectionnez d’abord le véhicule dans la recherche ou dans le catalogue HP-Web."}
+      </p>}
+    </section>
     <div aria-live="polite">
       {error && <p className="text-sm text-red-300">{error}</p>}
       {rows?.length === 0 && <p className="text-sm">Aucune variante renvoyée. Vérifiez les critères ou retirez le filtre moteur.</p>}
     </div>
     {!!rows?.length && <label className="grid gap-1 text-sm">Confirmer la variante dans le catalogue
-      <select value={active ?? ""} onChange={e => { setActive(e.target.value === "" ? undefined : Number(e.target.value)); setFilter(""); setCategory(""); }}
+      <select value={active ?? ""} onChange={e => { setActive(e.target.value === "" ? undefined : Number(e.target.value)); setFilter(""); setCategory(shortcut?.category || ""); }}
         className="w-full rounded-xl border border-slate-600 bg-slate-900 px-3 py-2">
         <option value="">Choisissez la version correspondant au véhicule</option>
         {rows.map((v, i) => <option key={i} value={i}>{label(v)}</option>)}
@@ -91,7 +104,7 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
       <p className="text-sm">Rubriques à rechercher : {hpDocumentCategories.join(" · ")}</p>
       {selected.documents?.length ? <>
         <label className="grid gap-1 text-sm">Rubrique
-          <select value={category} onChange={e => setCategory(e.target.value)} className="rounded-xl border border-slate-600 bg-slate-900 px-3 py-2">
+          <select value={category} onChange={e => { setCategory(e.target.value); setShortcut(hpWebQuestions.find(q => q.category === e.target.value)); }} className="rounded-xl border border-slate-600 bg-slate-900 px-3 py-2">
             <option value="">Toutes les rubriques</option>
             {hpDocumentCategories.map(c => <option key={c}>{c}</option>)}
           </select>

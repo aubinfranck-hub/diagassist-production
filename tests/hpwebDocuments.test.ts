@@ -32,3 +32,11 @@ test("the legacy gateway echo is not shown as a catalog result", () => {
   assert.deepEqual(catalogCandidates([{ ...request, confirmed: false }]), []);
   assert.deepEqual(catalogCandidates([{ ...request, technicalData: { rawResultPreview: "text" } }]), []);
 });
+
+test("real HP-Web routes use path-specific non-secret navigation parameters", () => {
+  const verifiedPattern = "https://fr.hp-web.in/touch/site/layout/electronicComfort?typeId=test&vFSystemId=test&selectedComponentNumber=O156&fromVesa=true";
+  const entry = { title: "Schéma de câblage actuellement ouvert", url: verifiedPattern };
+  assert.deepEqual(licensedHpWebLinks([entry]), [entry]);
+  assert.deepEqual(licensedHpWebLinks([{...entry,url: verifiedPattern + "&vrid=restricted"}]), []);
+  assert.deepEqual(licensedHpWebLinks([{...entry,url: verifiedPattern.replace("electronicComfort","unknown")}]), []);
+});

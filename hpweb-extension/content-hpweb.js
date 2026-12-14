@@ -36,18 +36,33 @@
     if (document.querySelector("input[type=password]")) return { loginRequired: true, documents: [] };
     const seen = new Set();
     const documents = [];
+    const scoped = {
+      electronicComfort: ["typeId", "currentSubject", "currentPage", "vFSystemId", "selectedComponentNumber", "groupId", "currentSubPage", "haynesComfortElectronics", "fromVesa"],
+      electronicSystems: ["typeId", "currentSubject", "groupId", "currentPage", "vesaEM"],
+      repairManuals: ["typeId", "modelId", "groupId", "storyId", "altView", "extraInfo"],
+      repairTimes: ["typeId", "groupId"],
+      adjustmentData: ["typeId", "groupId", "fromOverview"],
+    };
+    const entries = [];
+    if (location.pathname === "/touch/site/layout/electronicComfort" &&
+        [...document.querySelectorAll("svg")].some(svg => { const r = svg.getBoundingClientRect(); return vis(svg) && r.width > 280 && r.height > 180; })) {
+      entries.push({ title: "Schéma de câblage actuellement ouvert", href: location.href, current: true });
+    }
     for (const anchor of document.querySelectorAll("a[href]")) {
-      if (!vis(anchor)) continue;
-      const title = label(anchor);
-      if (!/(sch[ée]ma|wiring|circuit|[ée]lectri|proc[ée]dure|repair|couples? de serrage|valeurs? de contr[oô]le|emplacement|components? location|manuel|technical)/i.test(title)) continue;
+      if (vis(anchor)) entries.push({ title: label(anchor), href: anchor.getAttribute("href"), current: false });
+    }
+    for (const { title, href, current } of entries) {
       let url;
-      try { url = new URL(anchor.getAttribute("href"), location.href); } catch { continue; }
+      try { url = new URL(href, location.href); } catch { continue; }
+      const route = url.pathname.split("/").pop();
+      if (!Object.prototype.hasOwnProperty.call(scoped, route) && !/(sch[ée]ma|wiring|circuit|[ée]lectri|proc[ée]dure|repair|couples? de serrage|valeurs? de contr[oô]le|emplacement|components? location|manuel|technical)/i.test(title)) continue;
+      if (!title) continue;
       if (url.origin !== "https://fr.hp-web.in" || url.username || url.password || url.hash ||
           url.href.length > 400 || !/^\/touch\/site\/layout\/[A-Za-z][A-Za-z0-9_-]*$/.test(url.pathname)) continue;
-      const allowed = new Set(["makeId", "modelGroupId", "modelTypeId", "documentId", "sectionId", "categoryId", "systemId"]);
+      const allowed = new Set(["makeId", "modelGroupId", "modelTypeId", "documentId", "sectionId", "categoryId", "systemId", ...(Object.prototype.hasOwnProperty.call(scoped, route) ? scoped[route] : [])]);
       const params = [...url.searchParams];
       if (params.some(([k,v]) => !allowed.has(k) || !/^[A-Za-z0-9_-]{1,64}$/.test(v)) ||
-          new Set(params.map(([key]) => key)).size !== params.length || url.href === location.href || seen.has(url.href)) continue;
+          new Set(params.map(([key]) => key)).size !== params.length || (!current && url.href === location.href) || seen.has(url.href)) continue;
       seen.add(url.href);
       documents.push({ title, url: url.href });
       if (documents.length >= 25) break;
