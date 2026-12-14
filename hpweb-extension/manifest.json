@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "DiagAssist × HP-Web",
-  "version": "0.2.0",
-  "description": "Permet à l'assistant vocal DiagAssist de naviguer dans HP-Web avec votre propre session et votre propre licence.",
+  "version": "0.4.0",
+  "description": "Recherche guidée des véhicules, schémas et documents dans votre session HP-Web autorisée.",
   "permissions": [
-    "tabs"
+    "tabs",
+    "storage"
   ],
   "host_permissions": [
     "*://*.hp-web.in/*"
@@ -18,7 +19,8 @@
         "*://*.hp-web.in/*"
       ],
       "js": [
-        "content-hpweb.js"
+        "content-hpweb.js",
+        "catalog.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

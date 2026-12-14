@@ -1,5 +1,6 @@
 import { safeHpWebCatalogUrl } from "./vinResolver";
 
+import { licensedHpWebLinks } from "./hpwebDocuments";
 import { hpDocumentCategories } from "./hpwebCategories";
 type Category = typeof hpDocumentCategories[number];
 type DocumentLink = { title: string; category: Category; url: string };
@@ -21,12 +22,13 @@ export function catalogCandidates(values: unknown): CatalogVehicle[] {
     if (!make || !model) return [];
     const catalogUrl = safeHpWebCatalogUrl(raw.catalogUrl);
     const metadata = record(raw.technicalData);
+    if (raw.confirmed === false || Object.hasOwn(metadata, "rawResultPreview")) return [];
     const seen = new Set<string>();
     const documents = (Array.isArray(metadata.documents) ? metadata.documents.slice(0, 40) : []).flatMap(value => {
       const raw = record(value);
       const title = typeof raw.title === "string" ? clean(raw.title, 140) : undefined;
       const category = hpDocumentCategories.find(c => c === raw.category);
-      const url = safeHpWebCatalogUrl(raw.url);
+      const url = title && licensedHpWebLinks([{ title, url: raw.url }], 140)[0]?.url;
       if (!title || !category || !url || seen.has(url)) return [];
       seen.add(url);
       return [{ title, category, url }];

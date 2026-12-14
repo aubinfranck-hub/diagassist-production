@@ -2,6 +2,7 @@ export type VehicleSource = "hp_web" | "nhtsa_vpic" | "cache" | "manual";
 
 export interface VehicleContext {
   vin?: string;
+  confirmed?: boolean;
   source: VehicleSource;
   make: string;
   model: string;
