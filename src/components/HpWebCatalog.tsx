@@ -6,6 +6,7 @@ import { hpDocumentCategories, hpWebQuestions } from "../modules/vehicle/hpwebCa
 
 import { officialHpWebFallback, verifiedHpWebDemo } from "../modules/vehicle/hpwebVerified";
 
+import { HpWebBrowserCatalog } from "./HpWebBrowserCatalog";
 import HpWebViewer from "./HpWebViewer";
 const fields = [
   ["make", "Marque", 40, "Hyundai"], ["model", "Modèle", 60, "Sonata"],
@@ -90,6 +91,7 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         }}>Reprendre les infos du VIN</button>}
       </div>
     </form>
+    <HpWebBrowserCatalog fields={input} />
     <section aria-label="Questions rapides" className="space-y-3 rounded-xl border border-slate-700 bg-slate-950 p-3">
       <h3 className="font-semibold">Questions rapides</h3>
       <p className="text-sm text-slate-300">Choisissez ce que vous voulez trouver. Les liens affichés dépendent du véhicule sélectionné.</p>
