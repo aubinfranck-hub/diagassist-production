@@ -235,15 +235,15 @@ export default function App() {
   }, []);
 
   // Navigation tabs
-  const [activeTab, setActiveTab] = useState<"diagnose" | "live" | "prices" | "admin" | "mechanics" | "parts" | "screening" | "assistance" | "depannage">(() => {
+  const [activeTab, setActiveTab] = useState<"diagnose" | "live" | "prices" | "admin" | "mechanics" | "parts" | "screening" | "assistance" | "depannage" | "hpweb">(() => {
     try {
       const q = new URLSearchParams(window.location.search);
       if (q.get("assistance") && q.get("payment") === "return") return "assistance"; // retour de paiement Jèko
       // Lien direct : /?tab=live | depannage | prices | assistance | screening | diagnose
       const tab = q.get("tab");
       if (tab === "depannage" && readUserMode() === "driver") return "assistance";
-      if (tab && ["diagnose", "live", "prices", "screening", "assistance", "depannage"].includes(tab)) {
-        return tab as "diagnose" | "live" | "prices" | "screening" | "assistance" | "depannage";
+      if (tab && ["diagnose", "live", "prices", "screening", "assistance", "depannage", "hpweb"].includes(tab)) {
+        return tab as "diagnose" | "live" | "prices" | "screening" | "assistance" | "depannage" | "hpweb";
       }
     } catch { /* ignoré */ }
     return readUserMode() === "driver" ? "assistance" : "diagnose";
@@ -864,6 +864,12 @@ export default function App() {
                   {activeTab === "diagnose" && <div className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />}
                 </button>
 
+                <button type="button" aria-current={activeTab === "hpweb" ? "page" : undefined}
+                  onClick={() => { setActiveTab("hpweb"); window.scrollTo({ top: 0 }); }}
+                  className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-xs font-bold uppercase ${activeTab === "hpweb" ? "bg-red-600 text-white" : "text-slate-400 hover:text-white"}`}>
+                  <FileText className="h-4 w-4" /> HP-Web
+                </button>
+
                 <button
                   onClick={() => {
                     setActiveTab("live");
@@ -1338,11 +1344,26 @@ export default function App() {
             {/* Bannières / images flottantes définies par l'admin */}
             <BannerDisplay />
 
+            {!isDriver && activeTab === "diagnose" && <div className="mb-5 space-y-2"><button type="button"
+              onClick={() => { setActiveTab("hpweb"); window.scrollTo({ top: 0 }); }}
+              className="flex w-full items-center justify-between gap-3 rounded-2xl border border-red-500/40 bg-slate-950 px-4 py-4 text-left text-white">
+              <span><span className="block font-bold">Ouvrir HP-Web</span><span className="block text-sm text-slate-300">Schémas, procédures et données techniques</span></span>
+              <ChevronRight aria-hidden="true" />
+            </button><a href="/?tab=hpweb" target="_blank" rel="noopener noreferrer" className="inline-block px-1 text-sm text-red-300 underline">Ouvrir HP-Web dans un écran à côté</a></div>}
             {!isDriver && (activeTab === "diagnose" || activeTab === "live") && <VehicleVinCard />}
+            {!isDriver && (activeTab === "hpweb" || activeTab === "diagnose" || activeTab === "live") &&
+              <div hidden={activeTab !== "hpweb"} className="space-y-5 pb-24 print:hidden">
+                <header className="rounded-2xl border border-white/10 bg-slate-950 px-5 py-5 text-white">
+                  <button type="button" onClick={() => { setActiveTab("diagnose"); window.scrollTo({ top: 0 }); }} className="mb-3 text-sm text-slate-300 underline">Retour à l’Atelier</button>
+                  <h1 className="text-3xl font-black">HP-Web</h1>
+                  <p className="mt-2 text-sm text-slate-300">Identifiez le véhicule et ouvrez sa documentation technique avec votre accès HP-Web. Le VIN est facultatif.</p>
+                </header>
+                <VehicleVinCard catalog />
+              </div>}
 
             {/* TAB 1: Diagnostic Workspace */}
-            {activeTab === "diagnose" && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {(activeTab === "diagnose" || activeTab === "hpweb") && (
+              <div className={activeTab === "hpweb" ? "hidden" : "grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"}>
                 
                 {/* Left side: Form Inputs */}
                 <div className="lg:col-span-5 space-y-4 print:hidden">

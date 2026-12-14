@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { VehicleContext } from "../modules/vehicle/vehicleContext";
 import type { CatalogVehicle } from "../modules/vehicle/hpwebCatalog";
+import { filterHpWebDocuments } from "../modules/vehicle/hpwebDocuments";
 import { hpDocumentCategories } from "../modules/vehicle/hpwebCategories";
 
 import HpWebViewer from "./HpWebViewer";
@@ -16,13 +17,14 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
   const [rows, setRows] = useState<CatalogVehicle[]>();
   const [active, setActive] = useState<number>();
   const [filter, setFilter] = useState("");
+  const [category, setCategory] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const selected = active === undefined ? undefined : rows?.[active];
 
-  function clear() { setRows(undefined); setActive(undefined); setFilter(""); setError(""); }
+  function clear() { setRows(undefined); setActive(undefined); setFilter(""); setCategory(""); setError(""); }
   async function search(event: FormEvent) {
     event.preventDefault();
     if (request.current) return;
@@ -54,8 +56,7 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
     }
   }
 
-  const docs = selected?.documents?.filter(d =>
-    !filter || (d.title + " " + d.category).toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase())) ?? [];
+  const docs = filterHpWebDocuments(selected?.documents ?? [], filter, category);
   return <section aria-labelledby={id + "-title"} className="premium-glass-card mb-6 space-y-3 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
     <h2 id={id + "-title"} className="font-bold">HP-Web · Documentation technique</h2>
     <p className="text-sm text-slate-300">Recherchez sans VIN, confirmez la variante, puis consultez les documents signalés par le catalogue.</p>
@@ -74,13 +75,12 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
         }}>Reprendre les infos du VIN</button>}
       </div>
     </form>
-    <HpWebViewer catalogUrl={selected?.catalogUrl} />
     <div aria-live="polite">
       {error && <p className="text-sm text-red-300">{error}</p>}
       {rows?.length === 0 && <p className="text-sm">Aucune variante renvoyée. Vérifiez les critères ou retirez le filtre moteur.</p>}
     </div>
     {!!rows?.length && <label className="grid gap-1 text-sm">Confirmer la variante dans le catalogue
-      <select value={active ?? ""} onChange={e => { setActive(e.target.value === "" ? undefined : Number(e.target.value)); setFilter(""); }}
+      <select value={active ?? ""} onChange={e => { setActive(e.target.value === "" ? undefined : Number(e.target.value)); setFilter(""); setCategory(""); }}
         className="w-full rounded-xl border border-slate-600 bg-slate-900 px-3 py-2">
         <option value="">Choisissez la version correspondant au véhicule</option>
         {rows.map((v, i) => <option key={i} value={i}>{label(v)}</option>)}
@@ -90,6 +90,12 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
       <h3 className="font-semibold">{label(selected)}</h3>
       <p className="text-sm">Rubriques à rechercher : {hpDocumentCategories.join(" · ")}</p>
       {selected.documents?.length ? <>
+        <label className="grid gap-1 text-sm">Rubrique
+          <select value={category} onChange={e => setCategory(e.target.value)} className="rounded-xl border border-slate-600 bg-slate-900 px-3 py-2">
+            <option value="">Toutes les rubriques</option>
+            {hpDocumentCategories.map(c => <option key={c}>{c}</option>)}
+          </select>
+        </label>
         <label className="grid gap-1 text-sm">Rechercher parmi les documents signalés
           <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Ex. schéma électrique" maxLength={80}
             className="rounded-xl border border-slate-600 bg-slate-900 px-3 py-2" />
@@ -101,5 +107,6 @@ export function HpWebCatalog({ prefill }: { prefill?: VehicleContext }) {
       </> : <p className="text-sm text-slate-300">La passerelle n’a fourni aucun lien de document pour cette variante. Consultez la rubrique dans HP-Web avec votre accès.</p>}
       {selected.catalogUrl && <a href={selected.catalogUrl} target="_blank" rel="noopener noreferrer" className="inline-block text-sm text-red-300 underline">Ouvrir cette variante dans HP-Web</a>}
     </div>}
+    <HpWebViewer key={selected?.catalogUrl || label(selected ?? {make:"",model:""})} catalogUrl={selected?.catalogUrl} />
   </section>;
 }

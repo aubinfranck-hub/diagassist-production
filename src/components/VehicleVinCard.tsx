@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { VinResolution } from "../modules/vehicle/vinResolver";
 import { HpWebCatalog } from "./HpWebCatalog";
 import type { VehicleContext } from "../modules/vehicle/vehicleContext";
@@ -16,7 +16,8 @@ const messages: Partial<Record<VinResolution["status"], string>> = {
   unavailable: "Recherche momentanément indisponible. Réessayez.",
 };
 
-export default function VehicleVinCard() {
+export default function VehicleVinCard({ catalog = false }: { catalog?: boolean }) {
+  const id = useId();
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<VinResolution>();
@@ -63,15 +64,13 @@ export default function VehicleVinCard() {
   const vehicle = result?.results?.[0];
   const isHp = result?.status === "matched" && result.source === "hp_web";
   const href = isHp ? vehicle?.catalogUrl : undefined;
-  return (
-    <>
-    <HpWebCatalog prefill={vehicle} />
-    <section aria-labelledby="vehicle-vin-heading" className="premium-glass-card mb-6 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
-      <h2 id="vehicle-vin-heading" className="font-bold">Identifier le véhicule par VIN</h2>
+  const vinForm = (
+    <section aria-labelledby={id + "-title"} className="premium-glass-card mb-6 rounded-2xl border border-white/10 p-4 text-slate-100 print:hidden">
+      <h2 id={id + "-title"} className="font-bold">Identifier le véhicule par VIN</h2>
       <p className="mt-1 text-sm text-slate-400">Consultez les données disponibles, sans passer par le chat IA.</p>
       <form onSubmit={submit} className="mt-3 flex flex-wrap gap-2">
-        <label htmlFor="vehicle-vin" className="sr-only">VIN (17 caractères)</label>
-        <input id="vehicle-vin" value={value} onChange={e => { setValue(e.target.value.toUpperCase()); setResult(undefined); setError(""); }}
+        <label htmlFor={id + "-vin"} className="sr-only">VIN (17 caractères)</label>
+        <input id={id + "-vin"} value={value} onChange={e => { setValue(e.target.value.toUpperCase()); setResult(undefined); setError(""); }}
           disabled={busy} placeholder="VIN (17 caractères)" autoComplete="off" spellCheck={false}
           className="min-w-0 flex-1 rounded-xl border border-slate-600 bg-slate-900 px-3 py-2 font-mono" />
         <button disabled={busy} className="rounded-xl bg-red-700 px-4 py-2 font-semibold text-white disabled:opacity-60">
@@ -98,6 +97,9 @@ export default function VehicleVinCard() {
         </div>}
       </div>
     </section>
-    </>
   );
+  return catalog ? <>
+    <HpWebCatalog prefill={vehicle} />
+    <details className="rounded-2xl bg-slate-950 text-slate-100"><summary className="cursor-pointer px-4 py-3 font-semibold">Identifier le véhicule par VIN (facultatif)</summary>{vinForm}</details>
+  </> : vinForm;
 }

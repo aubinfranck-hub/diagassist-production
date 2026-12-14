@@ -56,12 +56,16 @@ export function makeVinResolver(
     try {
       const rows = (await hpLookup(vin)).filter(row => normalizeVin(row?.vin) === vin);
       const row = rows.length === 1 ? rows[0] : undefined;
-      if (row && field(row.make) && field(row.model) && field(row.year)) {
+      // Le gateway historique renvoie parfois les champs de la requête, pas une fiche.
+      const catalogUrl = safeHpWebCatalogUrl(row?.catalogUrl);
+      if (row && row.confirmed !== false && (row.confirmed === true || catalogUrl) &&
+          !Object.hasOwn(row.technicalData ?? {}, "rawResultPreview") &&
+          field(row.make) && field(row.model) && field(row.year)) {
         return { source: "hp_web", status: "matched", results: [{
           source: "hp_web", make: field(row.make)!, model: field(row.model)!, year: field(row.year),
           generation: field(row.generation), engine: field(row.engine), fuel: field(row.fuel),
           displacement: field(row.displacement), power: field(row.power), transmission: field(row.transmission),
-          catalogUrl: safeHpWebCatalogUrl(row.catalogUrl),
+          catalogUrl,
           retrievedAt: new Date().toISOString(),
         }] };
       }

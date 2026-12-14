@@ -77,3 +77,11 @@ test("HTTP /api/vehicle/vin and legacy route reject invalid VINs and require aut
     }
   } finally { server.close(); }
 });
+
+test("a gateway echo of the requested VIN must fall back to vPIC", async () => {
+  const result = await makeVinResolver(async () => [{ ...licensed, confirmed: false,
+    technicalData: { rawResultPreview: "legacy echo" },
+  }], async () => reply({ Results: [row] }))(vin);
+  assert.equal(result.source, "nhtsa_vpic");
+  assert.equal(result.status, "decoded");
+});
