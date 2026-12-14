@@ -52,9 +52,14 @@ async function snapshotWithRetry(tabId) {
 
 async function run(action, args) {
   if (action === "licensed-view") {
-    const tab = await findTab();
-    if (!tab?.id) return { ok: false, error: "Ouvrez HP-Web et sélectionnez le véhicule." };
-    const result = await sendToContent(tab.id, "licensed-view", {});
+    // Do not reuse the voice copilot's remembered tab; the viewer must not pick
+    // the wrong vehicle when multiple licensed tabs are open.
+    const eligible = (await chrome.tabs.query({ url: "https://fr.hp-web.in/*" }))
+      .filter(tab => Number.isInteger(tab.id) && typeof tab.url === "string" &&
+        new URL(tab.url).origin === "https://fr.hp-web.in");
+    if (eligible.length > 1) return { ok: false, code: "multiple-hpweb-tabs" };
+    if (!eligible.length) return { ok: false, code: "no-hpweb-tab" };
+    const result = await sendToContent(eligible[0].id, "licensed-view", {});
     if (!result?.view) return { ok: false, error: "La page HP-Web n’est pas encore lisible." };
     return { ok: true, view: result.view };
   }

@@ -19,7 +19,12 @@ export default function HpWebViewer({catalogUrl}: {catalogUrl?: string}) {
       pending.current = undefined;
       window.clearTimeout(timer.current);
       setBusy(false);
-      if (event.data.ok !== true) { setStatus("Ouvrez HP-Web, sélectionnez la variante, puis actualisez ici."); return; }
+      if (event.data.ok !== true) {
+        setStatus(event.data.code === "multiple-hpweb-tabs"
+          ? "Plusieurs onglets HP-Web sont ouverts. Gardez seulement celui de ce véhicule, puis actualisez."
+          : "Ouvrez HP-Web, sélectionnez la variante, puis actualisez ici.");
+        return;
+      }
       if (event.data.view?.loginRequired) { setStatus("Connectez-vous dans HP-Web avec votre accès, puis actualisez ici."); return; }
       const found = licensedHpWebLinks(event.data.view?.documents);
       setDocs(found);

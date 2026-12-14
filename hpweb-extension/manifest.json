@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DiagAssist × HP-Web",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Permet à l'assistant vocal DiagAssist de naviguer dans HP-Web avec votre propre session et votre propre licence.",
   "permissions": [
     "tabs"
