@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 
+import { hpWebQuestionChoice } from "../modules/vehicle/hpwebQuestionChoice";
+import type { hpWebQuestions } from "../modules/vehicle/hpwebCategories";
+
+type Question = (typeof hpWebQuestions)[number];
 type Fields = { make: string; model: string; year: string; engine: string };
 type Choice = { key: string; kind: string; text: string; detail: string; selected?: boolean };
 type View = { stage: string; heading?: string; choices: Choice[] };
@@ -31,7 +35,7 @@ function selectOptions(choices:Choice[],fields:Fields,filter:string) {
   });
 }
 
-export function HpWebBrowserCatalog({ fields }: { fields: Fields }) {
+export function HpWebBrowserCatalog({ fields, question }: { fields: Fields; question?: Question }) {
   const [available,setAvailable]=useState(false);
   const [view,setView]=useState<View>();
   const [filter,setFilter]=useState("");
@@ -62,7 +66,7 @@ export function HpWebBrowserCatalog({ fields }: { fields: Fields }) {
     });
   }
   function ask(choice:Choice, stage:string) {return command("catalog-choose",{...choice,stage});}
-  async function run(action:string, choice?:Choice) {
+  async function run(action:string, choice?:Choice, goal?:Question) {
     if(busy) return;
     setBusy(true);
     setMessage("");
@@ -76,12 +80,24 @@ export function HpWebBrowserCatalog({ fields }: { fields: Fields }) {
           if(model.length===1) r=await ask(model[0],r.view.stage);
         }
       }
+      let matchedGoal = false;
+      if (goal && r.ok && r.view && ["modelDetail","electronicSystems","electronicComfort"].includes(r.view.stage)) {
+        const target = hpWebQuestionChoice(goal.category, r.view.choices);
+        if (target) {
+          r = await ask(target, r.view.stage);
+          matchedGoal = !!r.ok;
+        }
+      }
       if(r.view && Array.isArray(r.view.choices)) {
         setView(r.view);
         setFilter("");
         if (choice?.kind==="document" && ["electronicComfort","repairManuals","repairTimes","adjustmentData"].includes(r.view.stage)) {
-          await command("catalog-open");
-          setMessage("Document ouvert dans votre onglet HP-Web.");
+          const opened = await command("catalog-open");
+          setMessage(opened.ok ? "Document ouvert dans votre onglet HP-Web." : "Ouvrez le document dans votre onglet HP-Web.");
+        } else if (matchedGoal) {
+          setMessage("Rubrique trouvée dans HP-Web. Choisissez le document ou ouvrez la rubrique dans l’onglet.");
+        } else if (goal && !["makesOverview","modelOverview","modelTypes","login"].includes(r.view.stage)) {
+          setMessage("Aucune rubrique correspondante n’a été reconnue sur cette page. Vérifiez les choix HP-Web affichés.");
         }
       } else if(!r.ok && r.code!=="closed") {
         setMessage(r.code==="confirm-equipment" ? "Choisissez d’abord l’équipement exact dans la liste."
@@ -98,8 +114,11 @@ export function HpWebBrowserCatalog({ fields }: { fields: Fields }) {
     <h3 className="font-semibold">Catalogue HP-Web connecté</h3>
     <p className="text-sm text-slate-300">Interrogez le catalogue officiel sans VIN et sans IA. Choisissez la génération, le moteur et l’équipement exacts ; le schéma reste dans votre onglet HP-Web.</p>
     <div className="flex flex-wrap items-center gap-2">
-      <button type="button" disabled={busy} onClick={()=>void run("catalog-start")} className="rounded-lg bg-red-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">{view ? "Recommencer la recherche" : "Rechercher avec ma session HP-Web"}</button>
+      <button type="button" disabled={busy} onClick={()=>void run("catalog-start",undefined,question)} className="rounded-lg bg-red-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">{view ? "Recommencer la recherche" : "Rechercher avec ma session HP-Web"}</button>
       {view && <>
+        {question && ["modelDetail","electronicSystems","electronicComfort"].includes(view.stage) &&
+          <button type="button" disabled={busy} onClick={()=>void run("catalog-read",undefined,question)}
+            className="rounded-lg bg-red-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">Chercher la rubrique : {question.category}</button>}
         <button type="button" disabled={busy} onClick={()=>void run("catalog-read")} className="rounded-lg border border-slate-600 px-3 py-2 text-sm">Actualiser</button>
         <button type="button" disabled={busy} onClick={()=>void run("catalog-open")} className="rounded-lg border border-slate-600 px-3 py-2 text-sm">Voir dans HP-Web</button>
       </>}
@@ -113,7 +132,7 @@ export function HpWebBrowserCatalog({ fields }: { fields: Fields }) {
           <input aria-label="Filtrer les choix HP-Web" value={filter} onChange={e=>setFilter(e.target.value)} maxLength={80} className="rounded-lg border border-slate-600 bg-slate-900 p-2" />
         </label>
         <ul className="max-h-96 space-y-1 overflow-y-auto">
-          {prioritised.map(c=><li key={c.key}><button type="button" disabled={busy} onClick={()=>void run("catalog-choose",c)} className="w-full rounded-lg border border-slate-700 p-2 text-left text-sm disabled:opacity-60">
+          {prioritised.map(c=><li key={c.key}><button type="button" disabled={busy} onClick={()=>void run("catalog-choose",c,c.kind==="motor" ? question : undefined)} className="w-full rounded-lg border border-slate-700 p-2 text-left text-sm disabled:opacity-60">
             {c.selected && "✓ "}{c.text}{c.detail && c.detail!==c.text && <span className="block text-xs text-slate-300">{c.detail}</span>}
           </button></li>)}
         </ul>

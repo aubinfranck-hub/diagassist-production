@@ -26,7 +26,7 @@ import { planLiveDiagnostic as planLiveDiagnosticLocal } from "./src/modules/liv
 import { initGestionSchema, registerGestionRoutes, syncAllShop as syncGestionShop } from "./src/modules/gestion/gestion";
 import { importCategory, fetchCategory, import3hCategory, fetch3hProducts, fetch3hCategories } from "./src/modules/shop/supplierImport";
 import { registerHpWebRoutes } from "./src/modules/vehicle/hpweb.routes";
-import { findVin, normalizeVin, resolveVin, vinEvidence } from "./src/modules/vehicle/vinResolver";
+import { findVin, normalizeVin, resolveVin, resolvePublicVin, vinEvidence } from "./src/modules/vehicle/vinResolver";
 import { searchHpWeb, hpWebNav, formatHpWebPage, type HpWebPage } from "./src/modules/vehicle/hpwebClient";
 import { getGeminiKeys } from "./src/utils/geminiKeys";
 
@@ -2917,7 +2917,7 @@ RÈGLES DE FORMATAGE VOCAL ET DE TON (CRUCIAL) :
 
       const chatNameInstruction = getNameInstruction(chatPhone);
       const messageVin = findVin(message);
-      const vinContext = messageVin ? "\n\n" + vinEvidence(await resolveVin(messageVin)) : "";
+      const vinContext = messageVin ? "\n\n" + vinEvidence(await resolvePublicVin(messageVin)) : "";
 
       const systemInstruction = `Tu es DiagAssist, un technicien automobile expérimenté qui accompagne un mécanicien ou un particulier étape par étape dans un diagnostic réel, avec des outils simples et accessibles en Afrique francophone (Côte d'Ivoire / Abidjan). Tu ne réponds jamais comme un dictionnaire de codes défauts. Tu mènes une enquête.
 ${chatNameInstruction}
@@ -5851,7 +5851,7 @@ Directives pour ce tour :
   });
 
   // HP-Web : recherche métier côté serveur, jamais depuis le navigateur.
-  registerHpWebRoutes(app, requireAuth);
+  registerHpWebRoutes(app, requireAuth, (req: any) => userAccounts.get(req.session?.phone)?.isAdmin === true);
 
   app.post("/api/auth/logout", requireAuth, async (req: any, res) => {
     if (dbPool) await dbPool.query("DELETE FROM sessions WHERE token=$1", [tokenKey(req.sessionToken)]);
@@ -5972,6 +5972,9 @@ Directives pour ce tour :
   wss.on("connection", (clientWs) => {
     console.log("[WebSocket] Client connected to real-time voice bridge.");
     const connPhone: string = (clientWs as any)._authPhone || "";
+    const mayUseHpWeb = () => userAccounts.get(connPhone)?.isAdmin === true &&
+      sessionIsValid(sessions.get(tokenKey((clientWs as any)._token || "")));
+    const isHpWebTool = (name: string) => name === "rechercher_vehicule_hpweb" || name.startsWith("hpweb_");
     const connPlan: string = (clientWs as any)._plan || "";
     const connStartedAt = Date.now();
     let startInProgress = false;
@@ -6146,7 +6149,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                 // Reprise de session + compression du contexte : les appels longs ne coupent plus net.
                 sessionResumption: resumeFrom ? { handle: resumeFrom } : {},
                 contextWindowCompression: { slidingWindow: {} },
-                tools: [{ functionDeclarations: LIVE_AGENT_TOOL_DECLARATIONS }],
+                tools: [{ functionDeclarations: LIVE_AGENT_TOOL_DECLARATIONS.filter(tool => !isHpWebTool(tool.name) || mayUseHpWeb()) }],
                 outputAudioTranscription: {},
                 inputAudioTranscription: {},
                 // AMÉLIORATION : détection de voix (VAD) plus sensible et plus rapide, pour que
@@ -6237,7 +6240,9 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                           clientWs.send(JSON.stringify({ type: "toolCall", name: fc.name }));
                           let result: string;
                           try {
-                            if (fc.name === "piloter_diagnostic") {
+                            if (typeof fc.name === "string" && isHpWebTool(fc.name) && !mayUseHpWeb()) {
+                              result = "La documentation HP-Web est réservée aux sessions administrateur.";
+                            } else if (fc.name === "piloter_diagnostic") {
                               if (!liveAgentState) liveAgentState = createLiveAgentState(liveAgentSessionId, diagnosticContext);
                               result = pilotLiveDiagnostic(fc.args || {}, liveAgentState);
                               await saveLiveAgentState((clientWs as any)._authPhone || "", liveAgentState);
@@ -6445,7 +6450,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             // Injecte seulement une identification sourcée, jamais le premier résultat ambigu.
             const contextVin = findVin(diagnosticContext);
             if (contextVin && !incomingResume) {
-              void resolveVin(contextVin).then(data => {
+              void resolvePublicVin(contextVin).then(data => {
                 if (isClosed || !geminiSession) return;
                 const vehicle = data.results[0];
                 if (vehicle && liveAgentState) {
@@ -6485,7 +6490,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             }
           }
         } else if (message.type === "hpwebExtension") {
-          (clientWs as any)._hpExt = message.ready === true;
+          (clientWs as any)._hpExt = mayUseHpWeb() && message.ready === true;
         } else if (message.type === "hpwebResult") {
           const cb = (clientWs as any)._hpPending?.get(String(message.id));
           if (cb) { (clientWs as any)._hpPending.delete(String(message.id)); cb(message); }

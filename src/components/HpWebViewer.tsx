@@ -2,9 +2,9 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { filterHpWebDocuments, licensedHpWebLinks } from "../modules/vehicle/hpwebDocuments";
 
 type Link = { title: string; url: string };
-const favoriteKey = "diagassist.hpweb.document-links.v1";
 const home = "https://fr.hp-web.in/";
-export default function HpWebViewer({catalogUrl}: {catalogUrl?: string}) {
+export default function HpWebViewer({catalogUrl, account}: {catalogUrl?: string; account: string}) {
+  const favoriteKey = "diagassist.hpweb.document-links.v2." + account;
   const [query, setQuery] = useState("");
   const [bookmarks, setBookmarks] = useState<Link[]>(() => {
     try { return licensedHpWebLinks(JSON.parse(localStorage.getItem(favoriteKey) || "[]")); } catch { return []; }

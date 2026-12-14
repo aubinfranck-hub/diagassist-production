@@ -61,7 +61,8 @@ test("a provider warning, empty match, or outage is never a confirmed vehicle", 
 
 test("HTTP /api/vehicle/vin and legacy route reject invalid VINs and require authentication", async () => {
   const app=express(); app.use(express.json());
-  registerHpWebRoutes(app,(req,res,next) => {if(req.headers.authorization==="Bearer local-test") next(); else res.sendStatus(401);});
+  registerHpWebRoutes(app,(req,res,next) => {if(["Bearer local-test","Bearer local-admin"].includes(req.headers.authorization || "")) next(); else res.sendStatus(401);},
+    req => req.headers.authorization === "Bearer local-admin");
   const server=app.listen(0,"127.0.0.1");
   await once(server,"listening");
   try {
@@ -70,7 +71,12 @@ test("HTTP /api/vehicle/vin and legacy route reject invalid VINs and require aut
       const url="http://127.0.0.1:"+port+path;
       const init={method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({vin:vin+"0"})};
       assert.equal((await fetch(url,init)).status,401);
-      const response=await fetch(url,{...init,headers:{...init.headers,Authorization:"Bearer local-test"}});
+      if (path.endsWith("/search")) {
+        const forbidden=await fetch(url,{...init,headers:{...init.headers,Authorization:"Bearer local-test","X-Admin-Code":"ignored"}});
+        assert.equal(forbidden.status,403);
+        assert.equal(forbidden.headers.get("cache-control"),"no-store");
+      }
+      const response=await fetch(url,{...init,headers:{...init.headers,Authorization:path.endsWith("/search") ? "Bearer local-admin" : "Bearer local-test"}});
       assert.equal(response.status,400);
       assert.equal(response.headers.get("cache-control"),"no-store");
       assert.equal((await response.json() as {status:string}).status,"invalid");
