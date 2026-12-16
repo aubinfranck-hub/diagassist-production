@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Ticket, X, Loader2, Check, AlertCircle } from "lucide-react";
 import { CreditsInfo, CreditsOpenDetail, creditsChanged, fetchCredits, formatFcfa } from "./creditsBus";
+import ManualPayBox from "../payments/ManualPayBox";
+import { ManualMode, fetchManualMode } from "../payments/manualPayment";
 
 type Method = "orange" | "wave" | "mtn" | "moov";
 const METHODS: { id: Method; label: string }[] = [
@@ -18,6 +20,8 @@ export default function CreditsHost() {
   const [state, setState] = useState<"idle" | "creating" | "waiting" | "success" | "error">("idle");
   const [message, setMessage] = useState("");
   const timer = useRef<number | undefined>(undefined);
+  // Paiement de secours (Wave + validation par l'équipe) quand le paiement automatique est en pause.
+  const [manual, setManual] = useState<ManualMode>({ enabled: false, wavePayLink: "" });
 
   const stopPolling = () => { if (timer.current) window.clearInterval(timer.current); timer.current = undefined; };
   useEffect(() => stopPolling, []);
@@ -46,6 +50,7 @@ export default function CreditsHost() {
       setOpen(true); setExhausted(Boolean(detail.exhausted));
       if (!detail.reference) { setState("idle"); setMessage(""); }
       fetchCredits().then(i => { setInfo(i); if (i?.packs.length) setPackId(p => p || i.packs[0].id); });
+      fetchManualMode().then(setManual);
       if (detail.reference) poll(detail.reference);
     };
     window.addEventListener("diag-credits-open", onOpen);
@@ -108,7 +113,7 @@ export default function CreditsHost() {
           </div>
         ) : !info ? (
           <div className="py-6 text-center"><Loader2 className="w-6 h-6 mx-auto animate-spin text-slate-400" /></div>
-        ) : info.packs.length === 0 || !info.paymentEnabled ? (
+        ) : info.packs.length === 0 || (!info.paymentEnabled && !manual.enabled) ? (
           <p className="text-sm text-slate-300 py-4">L'achat de diagnostics n'est pas disponible pour le moment. Réessayez plus tard.</p>
         ) : (
           <>
@@ -122,6 +127,9 @@ export default function CreditsHost() {
                 </button>
               ))}
             </div>
+            {manual.enabled ? (pack && (
+              <ManualPayBox kind="credits" item={pack.id} amount={pack.priceXof} label={`${pack.label} (${pack.credits} diagnostics)`} wavePayLink={manual.wavePayLink} />
+            )) : (<>
             <div className="grid grid-cols-2 gap-2">
               {METHODS.map(m => (
                 <button key={m.id} onClick={() => setMethod(m.id)} className={`py-2 rounded-lg text-xs font-extrabold border ${method === m.id ? "border-amber-400 bg-amber-400/10" : "border-white/10 hover:bg-white/5"}`}>{m.label}</button>
@@ -134,6 +142,7 @@ export default function CreditsHost() {
               {state === "creating" && <Loader2 className="w-4 h-4 animate-spin" />}
               {pack ? `Payer ${formatFcfa(pack.priceXof)}` : "Choisir un pack"}
             </button>
+            </>)}
           </>
         )}
       </div>

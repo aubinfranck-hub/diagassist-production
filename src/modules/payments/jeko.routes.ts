@@ -9,7 +9,7 @@ const JEKO_API_BASE = "https://api.jeko.africa";
 // (voir PLAN_LIMITS / PLAN_DURATIONS_MS dans server.ts). Le montant est en XOF (F CFA) ;
 // Jèko attend "amountCents" = montant_XOF * 100 (le franc CFA n'a pas de subdivision réelle,
 // c'est une convention d'unité de leur API — ex: amountCents 50000 = 500 XOF).
-const PLAN_PRICES_XOF: Record<string, number> = {
+export const PLAN_PRICES_XOF: Record<string, number> = {
   payg_active: 500,
   owner_week: 500,
   lite: 6000,

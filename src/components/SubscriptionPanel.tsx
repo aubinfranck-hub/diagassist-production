@@ -5,6 +5,8 @@ import {
 } from "lucide-react";
 import { SubscriptionPlan } from "../types";
 import AdminClientDashboard from "./AdminClientDashboard";
+import ManualPayBox from "./payments/ManualPayBox";
+import { ManualMode, fetchManualMode } from "./payments/manualPayment";
 
 interface SubscriptionPanelProps {
   currentPlan: SubscriptionPlan;
@@ -32,6 +34,10 @@ export default function SubscriptionPanel({ currentPlan, onPlanChange, onActivat
 
   useEffect(() => () => { if (pollIntervalRef.current) window.clearInterval(pollIntervalRef.current); }, []);
 
+  // Paiement de secours (Wave + validation par l'équipe) quand le paiement automatique est en pause.
+  const [manualMode, setManualMode] = useState<ManualMode>({ enabled: false, wavePayLink: "" });
+  useEffect(() => { fetchManualMode().then(setManualMode); }, []);
+
   const planForAmount = (amount: number): SubscriptionPlan =>
     amount === 15000 ? "premium"
     : amount === 500 ? (isOwner ? "owner_week" : "payg_active")
@@ -43,7 +49,10 @@ export default function SubscriptionPanel({ currentPlan, onPlanChange, onActivat
     pollIntervalRef.current = window.setInterval(async () => {
       attempts += 1;
       if (attempts > 60) { // ~5 min (5s d'intervalle)
+        // Sans cette sortie, le bouton restait bloqué sur « En attente de confirmation… ».
         window.clearInterval(pollIntervalRef.current);
+        setPayStatus("error");
+        setPayError("Pas encore de confirmation du paiement. Si vous avez été débité, votre forfait sera activé dès réception ; sinon, réessayez.");
         return;
       }
       try {
@@ -454,10 +463,18 @@ export default function SubscriptionPanel({ currentPlan, onPlanChange, onActivat
             <span className="font-display font-black text-red-400 block text-base uppercase tracking-wide">
               Finaliser l'abonnement {selectedAmount === 15000 ? "Premium" : selectedAmount === 500 ? (isOwner ? "Pass Semaine" : "Forfait Jour") : "Lite"}
             </span>
-            <span className="text-xs text-slate-400 font-mono">{selectedAmount.toLocaleString("fr-FR")} F CFA — paiement Mobile Money automatique</span>
+            <span className="text-xs text-slate-400 font-mono">{selectedAmount.toLocaleString("fr-FR")} F CFA — {manualMode.enabled ? "paiement Wave vérifié par l'équipe" : "paiement Mobile Money automatique"}</span>
           </div>
 
-          {payStatus === "success" ? (
+          {manualMode.enabled && payStatus !== "success" ? (
+            <ManualPayBox
+              kind="plan"
+              item={planForAmount(selectedAmount)}
+              amount={selectedAmount}
+              label={selectedAmount === 15000 ? "Premium" : selectedAmount === 500 ? (isOwner ? "Pass Semaine" : "Forfait Jour") : "Lite"}
+              wavePayLink={manualMode.wavePayLink}
+            />
+          ) : payStatus === "success" ? (
             <div className="flex items-center gap-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-4 text-emerald-300 text-sm font-bold">
               <Check className="w-5 h-5 shrink-0" />
               <span>Paiement confirmé — votre forfait est activé !</span>
@@ -521,7 +538,7 @@ export default function SubscriptionPanel({ currentPlan, onPlanChange, onActivat
             </>
           )}
 
-          <details className="text-xs text-slate-500">
+          {!manualMode.enabled && <details className="text-xs text-slate-500">
             <summary className="cursor-pointer hover:text-slate-400">Le paiement en ligne ne fonctionne pas ? Payer via Wave manuellement</summary>
             <div className="mt-3 space-y-3">
               <button
@@ -540,7 +557,7 @@ export default function SubscriptionPanel({ currentPlan, onPlanChange, onActivat
                 <span>{requestSent ? "Demande envoyée ✓" : "J'ai payé par virement — Confirmer"}</span>
               </button>
             </div>
-          </details>
+          </details>}
           </>
           )}
         </div>
