@@ -108,7 +108,7 @@ interface CaptureItem {
   id: string;
   kind: "image" | "video" | "file";
   url: string;
-  status: "envoi" | "ok";
+  status: "envoi" | "ok" | "erreur";
   base64?: string;
   mimeType?: string;
   fileName?: string;
@@ -147,6 +147,7 @@ export default function DiagAssistLiveScreen({
   const [callState, setCallState] = useState<"idle" | "connecting" | "live">(
     isLiveActive ? "live" : "idle"
   );
+  const [textFallback, setTextFallback] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [captures, setCaptures] = useState<CaptureItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -749,12 +750,18 @@ export default function DiagAssistLiveScreen({
     stopAllAudioPlayback();
     stopSpeech();
     setCallState("connecting");
+    setTextFallback(false);
+    setIsLiveActive(false);
     setLiveWhatsappUrl(null);
     playMicStartSound();
 
     try {
       // 1. Acquire mic stream
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (generation !== callGenerationRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       micStreamRef.current = stream;
 
       // 2. Audio Contexts (16kHz for input mic, 24kHz for Gemini output)
@@ -770,6 +777,8 @@ export default function DiagAssistLiveScreen({
       // (texte affiché normalement). On force explicitement la reprise des deux contextes.
       if (inputCtx.state === "suspended") await inputCtx.resume();
       if (outputCtx.state === "suspended") await outputCtx.resume();
+
+      if (generation !== callGenerationRef.current) return;
 
       // 3. Connect WebSocket
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -788,7 +797,6 @@ export default function DiagAssistLiveScreen({
           return;
         }
         console.log("[LiveWS] Connected to Gemini Live server.");
-        reconnectAttemptsRef.current = 0; // connexion réussie, on réinitialise le compteur
 
         const contextText = buildReportContext(diagnosis);
 
@@ -798,17 +806,33 @@ export default function DiagAssistLiveScreen({
           resumeHandle: resumeHandleRef.current || undefined
         }));
 
-        setCallState("live");
-        setIsLiveActive(true);
-        resetLiveInactivityTimer();
-        playNotificationSound();
-        setToast("Duplex vocal actif — Parlez à voix haute, DiagAssist vous écoute.");
       };
 
+      let liveMicReady = false;
+      let disconnectMessage = "Connexion vocale indisponible. Réessayez ou utilisez le diagnostic écrit.";
+      const readyTimeout = setTimeout(() => {
+        if (wsRef.current === ws && generation === callGenerationRef.current) ws.close();
+      }, 20_000);
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws || generation !== callGenerationRef.current) return;
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === "audio") {
+          if (msg.type === "connected") {
+            clearTimeout(readyTimeout);
+            liveMicReady = msg.fallback !== "deepseek";
+            setTextFallback(!liveMicReady);
+            reconnectAttemptsRef.current = 0;
+            setCallState("live");
+            setIsLiveActive(true);
+            resetLiveInactivityTimer();
+            playNotificationSound();
+            setToast(liveMicReady ? "Connexion vocale active." : "Mode secours : écrivez ou envoyez une photo. Le micro est indisponible.");
+          } else if (msg.type === "mediaAck") {
+            setCaptures((items) => items.map((item) =>
+              item.id === msg.id ? { ...item, status: msg.status === "ok" ? "ok" : "erreur" } : item
+            ));
+            setToast(msg.message);
+          } else if (msg.type === "audio") {
             globalAdManager.setGeminiSpeakingStatus(true);
             playAudioChunk(msg.audio);
           } else if (msg.type === "resumeHandle") {
@@ -816,7 +840,8 @@ export default function DiagAssistLiveScreen({
           } else if (msg.type === "limit") {
             // Limite atteinte côté serveur : pas de reconnexion automatique.
             reconnectAttemptsRef.current = 99;
-            setToast(msg.message || "Limite d'appel atteinte.");
+            disconnectMessage = msg.message || "Limite d'appel atteinte.";
+            setToast(disconnectMessage);
           } else if (msg.type === "interrupted") {
             globalAdManager.setGeminiSpeakingStatus(false);
             stopAllAudioPlayback();
@@ -864,13 +889,19 @@ export default function DiagAssistLiveScreen({
       };
 
       ws.onerror = (err) => {
+        if (wsRef.current !== ws || generation !== callGenerationRef.current) return;
         console.warn("WebSocket Live error:", err);
         // Ne pas lancer une deuxième voix locale ici : on attend onclose et sa reconnexion.
         setToast("Connexion vocale instable — reconnexion en cours...");
       };
 
       ws.onclose = (ev) => {
+        clearTimeout(readyTimeout);
+        if (wsRef.current !== ws || generation !== callGenerationRef.current) return;
         console.log("[LiveWS] WebSocket closed.");
+        setCaptures((items) => items.map((item) => item.status === "envoi" ? { ...item, status: "erreur" } : item));
+        setCallState("connecting");
+        setIsLiveActive(false);
         if (ev.code === 4008 || ev.code === 4009) reconnectAttemptsRef.current = 99;
         // Reconnexion automatique uniquement si la coupure est INATTENDUE (l'utilisateur n'a pas
         // raccroché lui-même — stopLiveCallSession met wsRef.current à null avant de fermer).
@@ -880,7 +911,7 @@ export default function DiagAssistLiveScreen({
           setToast(`Connexion vocale interrompue — nouvelle tentative (${reconnectAttemptsRef.current}/2)...`);
           reconnectTimerRef.current = setTimeout(() => {
             reconnectTimerRef.current = null;
-            if (wsRef.current === ws && generation === callGenerationRef.current && isLiveActive) {
+            if (wsRef.current === ws && generation === callGenerationRef.current) {
               // Nettoyage complet avant de recréer le WebSocket et les AudioContexts.
               wsRef.current = null;
               try { micStreamRef.current?.getTracks().forEach((track) => track.stop()); } catch {}
@@ -895,6 +926,9 @@ export default function DiagAssistLiveScreen({
               startLiveCallSession();
             }
           }, 900);
+        } else {
+          stopLiveCallSession();
+          setToast(disconnectMessage);
         }
       };
 
@@ -907,7 +941,7 @@ export default function DiagAssistLiveScreen({
       processor.connect(inputCtx.destination);
 
       processor.onaudioprocess = (e) => {
-        if (ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
+        if (liveMicReady && ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
           // AMÉLIORATION : en connexion faible (4G dégradée/3G), l'envoi du micro peut prendre du
           // retard sur le WebSocket. Sans garde-fou, les paquets s'accumulent en file d'attente et
           // arrivent de plus en plus en retard — Gemini "n'entend plus bien" ce qui vient de se
@@ -923,13 +957,12 @@ export default function DiagAssistLiveScreen({
       };
 
     } catch (err: any) {
+      if (generation !== callGenerationRef.current) return;
       console.warn("Could not start WebSocket Live Audio stream:", err);
-      // Fallback to active live state with SpeechSynthesis
-      setCallState("live");
-      setIsLiveActive(true);
-      setToast("Avis : Duplex micro local actif (Synthèse vocale Gemini active).");
-      // Initial greeting aloud
-      speakText("Je suis DiagAssist, à votre écoute.");
+      stopLiveCallSession();
+      setToast(err?.name === "NotAllowedError"
+        ? "Micro bloqué. Autorisez-le dans votre navigateur ou utilisez le diagnostic écrit."
+        : "Impossible de démarrer le vocal. Réessayez ou utilisez le diagnostic écrit.");
     }
   };
 
@@ -937,6 +970,10 @@ export default function DiagAssistLiveScreen({
   const stopLiveCallSession = () => {
     resumeHandleRef.current = null; // un nouvel appel repart d'une session neuve
     setLivePartCards([]);
+    reconnectAttemptsRef.current = 0;
+    if (wsRef.current) {
+      setCaptures((items) => items.map((item) => item.status === "envoi" ? { ...item, status: "erreur" } : item));
+    }
     playMicStopSound();
 
     callGenerationRef.current++;
@@ -979,6 +1016,7 @@ export default function DiagAssistLiveScreen({
     stopSpeech();
 
     setCallState("idle");
+    setTextFallback(false);
     setIsLiveActive(false);
     setCurrentlySpeakingId(null);
     setToast("Appel vocal terminé.");
@@ -987,20 +1025,6 @@ export default function DiagAssistLiveScreen({
   // Helper to determine if the Gemini Live WebSocket session is genuinely active
   const isLiveSessionActive = (): boolean => {
     return callState === "live" && wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN;
-  };
-
-  // Dedicated function for sending an image during an active Gemini Live call via sendRealtimeInput
-  const sendImageDuringLive = async (base64Data: string, mimeType: string, fileName: string) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      throw new Error("Session Gemini Live inexistante ou déconnectée");
-    }
-
-    console.log("[LiveWS] Sending realtime image input to Gemini Live session via sendRealtimeInput...");
-    wsRef.current.send(JSON.stringify({
-      type: "image",
-      data: base64Data,
-      mimeType: mimeType.startsWith("image/") ? mimeType : "image/jpeg"
-    }));
   };
 
   // Automatic Vocal Ad Triggering between AI messages (respects priority, interval, and max limits)
@@ -1028,6 +1052,10 @@ export default function DiagAssistLiveScreen({
 
   // Main image handler handling both Live active and Live inactive scenarios cleanly
   const handleImageInput = async (file: File) => {
+    if (callState === "connecting") {
+      setToast("Attendez que la connexion vocale soit prête avant d’envoyer la photo.");
+      return;
+    }
     if (file.size > 25 * 1024 * 1024) {
       setToast("⚠️ Fichier trop volumineux (25 Mo max).");
       return;
@@ -1060,11 +1088,28 @@ export default function DiagAssistLiveScreen({
         // --- 1. SESSION LIVE ACTIVE ---
         // Send image via sendRealtimeInput without interrupting the Live session or changing state
         try {
-          await sendImageDuringLive(base64Data, mimeType, file.name);
-          setToast(`✓ Photo envoyée à Gemini (${file.name}) — Analyse Live en cours...`);
-          setCaptures((c) =>
-            c.map((x) => (x.id === newItem.id ? { ...x, status: "ok" } : x))
-          );
+          if (kind !== "image") throw new Error("Seules les images sont prises en charge en direct.");
+          const socket = wsRef.current;
+          const bitmap = await createImageBitmap(file);
+          let jpeg: string;
+          try {
+            const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("Conversion de la photo indisponible.");
+            context.fillStyle = "#fff";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            jpeg = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
+          } finally {
+            bitmap.close();
+          }
+          if (!socket || socket !== wsRef.current || socket.readyState !== WebSocket.OPEN) {
+            throw new Error("Connexion vocale interrompue pendant la préparation de la photo.");
+          }
+          socket.send(JSON.stringify({ type: "image", id: newItem.id, data: jpeg, mimeType: "image/jpeg" }));
         } catch (err) {
           console.error("Erreur lors de l'envoi de l'image à Gemini Live:", err);
           setToast("⚠️ Impossible d'envoyer la photo. Vérifiez que la session de diagnostic est toujours active.");
@@ -1208,7 +1253,8 @@ export default function DiagAssistLiveScreen({
         <div style={{ display: "flex", gap: 6 }}>
           <button
             onClick={() => setIsMuted(!isMuted)}
-            title={isMuted ? "Micro coupé" : "Micro actif"}
+            disabled={textFallback}
+            title={textFallback ? "Micro indisponible en mode secours" : isMuted ? "Micro coupé" : "Micro actif"}
             style={{
               padding: "6px 8px",
               borderRadius: 8,
@@ -1522,7 +1568,9 @@ export default function DiagAssistLiveScreen({
               animation: callState === "live" ? "dotBlink 1.4s infinite" : "none",
             }}
           />
-          DUPLEX TEMPS RÉEL {callState === "live" ? "· ACTIF" : ""}
+          {callState === "live" && textFallback
+            ? "MODE SECOURS · MICRO INDISPONIBLE"
+            : `DUPLEX TEMPS RÉEL${callState === "live" ? " · ACTIF" : ""}`}
         </div>
 
         {/* Bouton Orbe Central */}
@@ -1573,7 +1621,7 @@ export default function DiagAssistLiveScreen({
           {callState === "idle" &&
             "Appuyez pour parler avec DiagAssist en direct pendant votre intervention."}
           {callState === "connecting" && "Établissement de la connexion vocale…"}
-          {callState === "live" && "En écoute — vous pouvez aussi joindre une photo ou vidéo à tout moment."}
+          {callState === "live" && "Vous pouvez envoyer une photo pendant la session."}
         </div>
 
         {callState === "live" && (
@@ -1799,6 +1847,8 @@ export default function DiagAssistLiveScreen({
               >
                 {c.status === "ok" ? (
                   <CheckCircle2 size={11} color={T.confirm} />
+                ) : c.status === "erreur" ? (
+                  <span aria-label="Échec de l’envoi" style={{ color: "#ff8080" }}>!</span>
                 ) : (
                   <span
                     style={{
