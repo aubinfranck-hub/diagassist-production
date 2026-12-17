@@ -32,7 +32,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "twilio": "^6.0.2",
-    "vite": "^6.2.3",
+    "vite": "^6.4.6",
     "ws": "^8.23.1"
   },
   "devDependencies": {
@@ -50,7 +50,7 @@
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
-    "vite": "^6.2.3"
+    "vite": "^6.4.6"
   },
   "engines": {
     "node": ">=22 <25"
