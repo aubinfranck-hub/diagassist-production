@@ -3,6 +3,7 @@ import { UserPlus, Users, MapPin, LogOut, RefreshCw, Key, AlertCircle, Shield, M
 import AssistanceAdmin from "./assistance/AssistanceAdmin";
 import LocalAdsAdmin from "./LocalAdsAdmin";
 import CreditsAdmin from "./credits/CreditsAdmin";
+import ManualPaymentsAdmin from "./payments/ManualPaymentsAdmin";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 
@@ -1026,6 +1027,9 @@ export default function AdminClientDashboard() {
           </div>
         )}
       </div>
+
+      {/* Paiement de secours : Wave + validation manuelle (panne Jèko) */}
+      <ManualPaymentsAdmin />
 
       {/* Paiements Jèko (abonnements payés en ligne) */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">

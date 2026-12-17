@@ -16,7 +16,8 @@ import { catchAsyncRoutes, normalizePhone, sessionIsValid, SESSION_MAX_AGE_MS } 
 import { UsageStore } from "./src/modules/security/usageStore";
 import { registerScreening } from "./src/modules/screening/screening.routes";
 import { registerLocalAds } from "./src/modules/ads/ads.routes";
-import { registerJekoPayments, jekoIsConfigured, createJekoRedirectPayment, fetchJekoPaymentStatus } from "./src/modules/payments/jeko.routes";
+import { registerJekoPayments, jekoIsConfigured, createJekoRedirectPayment, fetchJekoPaymentStatus, PLAN_PRICES_XOF } from "./src/modules/payments/jeko.routes";
+import { registerManualPayments, DEFAULT_WAVE_PAY_LINK } from "./src/modules/payments/manual";
 import { registerAssistance, initAssistance } from "./src/modules/assistance/assistance.routes";
 import { canonicalPhone } from "./src/modules/assistance/core";
 import { registerDiagnostic } from "./src/modules/diagnostic/routes";
@@ -5817,6 +5818,16 @@ Directives pour ce tour :
     getOrigin: (req) => process.env.APP_URL || `https://${req.headers.host}`,
     jeko: { isConfigured: jekoIsConfigured, create: createJekoRedirectPayment, fetchStatus: fetchJekoPaymentStatus },
   });
+  // Mise à jour des sessions ouvertes et du compteur d'usage après une activation de forfait payé
+  // (Jèko ou paiement manuel validé par l'admin).
+  const onPlanActivated = (phone: string, plan: string, activatedAt?: number) => {
+    if (activatedAt) userPlans.set(phone, { plan, activatedAt });
+    usageTracking.set(phone, { diagnosisCount: 0, periodStart: Date.now() });
+    for (const [, session] of sessions) {
+      if (session.phone === phone) session.plan = plan;
+    }
+  };
+
   registerJekoPayments(app, {
     diagnosticWebhook: diagnostic?.webhook,
     onCreditsWebhook: credits.webhook,
@@ -5829,13 +5840,7 @@ Directives pour ce tour :
     requireAuth,
     requireAdminAuth,
     setUserPlan,
-    onPlanActivated: (phone: string, plan: string, activatedAt?: number) => {
-      if (activatedAt) userPlans.set(phone, { plan, activatedAt });
-      usageTracking.set(phone, { diagnosisCount: 0, periodStart: Date.now() });
-      for (const [, session] of sessions) {
-        if (session.phone === phone) session.plan = plan;
-      }
-    },
+    onPlanActivated,
     dbQuery: dbPool ? (sql: string, params?: any[]) => dbPool!.query(sql, params) : undefined,
     dbTransaction: dbPool ? async work => {
       const client = await dbPool.connect();
@@ -5848,6 +5853,34 @@ Directives pour ce tour :
       finally { client.release(); }
     } : undefined,
     shop: dbPool ? { limiter: shopPublicLimiter, quote: quoteShopPayment, onPaid: syncShopPaymentState } : undefined,
+  });
+
+  // Paiement manuel de secours (panne Jèko) : Wave sur le lien marchand, puis validation par l'admin.
+  // Couvre les abonnements et les packs de diagnostics. Allumé/éteint depuis l'admin.
+  const PLAN_LABELS: Record<string, string> = { payg_active: "Forfait Jour", owner_week: "Pass Semaine", lite: "Abonnement Lite", premium: "Abonnement Premium" };
+  await registerManualPayments(app, {
+    dbQuery: dbPool ? (sql: string, params?: any[]) => dbPool!.query(sql, params) : undefined,
+    requireAuth, requireAdminAuth,
+    wavePayLink: process.env.WAVE_PAY_LINK || DEFAULT_WAVE_PAY_LINK,
+    defaultEnabled: process.env.PAIEMENT_MANUEL === "1",
+    adminName: (req: any) => req.session?.phone || "admin",
+    quote: async (kind, item) => {
+      if (kind === "plan") {
+        const amountXof = PLAN_PRICES_XOF[item];
+        return amountXof ? { amountXof, label: PLAN_LABELS[item] || item } : null;
+      }
+      const pack = (await credits!.store.getSettings()).packs.find(p => p.id === item && p.active);
+      return pack ? { amountXof: pack.priceXof, label: `${pack.label} (${pack.credits} diagnostics)`, units: pack.credits } : null;
+    },
+    fulfil: async (p) => {
+      if (p.kind === "plan") {
+        await setUserPlan(p.phone, p.item);
+        onPlanActivated(p.phone, p.item);
+      } else {
+        if (!(p.units > 0)) throw new Error("Pack sans diagnostics.");
+        await credits!.store.addPaid(p.phone, p.units);
+      }
+    },
   });
 
   // HP-Web : recherche métier côté serveur, jamais depuis le navigateur.
