@@ -15,12 +15,18 @@ async function provider(path: string, body?: any) {
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
 }
+// Helvetica (WinAnsi) couvre le français, y compris les apostrophes et guillemets typographiques saisis sur mobile.
+// Les autres caractères hors WinAnsi (œ, €, emojis…) sont transcrits ou remplacés, sans perdre les apostrophes.
+export function cleanPdfText(value: any): string {
+  return String(value ?? '')
+    .replace(/œ/g, 'oe').replace(/Œ/g, 'OE').replace(/€/g, 'EUR')
+    .replace(/[^\x09\x0A\x0D\x20-\xFF–—‘’“”]/g, ' ');
+}
 export async function makeDiagnosticPdf(b: any, kind: 'diagnostic' | 'entretien' | 'receipt', payments: any[] = []): Promise<Buffer> {
   const doc = new PDFDocument({ size: 'A4', margin: 48, info: { Title: `DiagAssist - ${kind} - ${b.reference}` } });
   const chunks: Buffer[] = [];
   const result = new Promise<Buffer>((resolve, reject) => { doc.on('data', c => chunks.push(c)); doc.on('end', () => resolve(Buffer.concat(chunks))); doc.on('error', reject); });
-  // Standard PDF Helvetica covers French; strip unsupported emoji from user-entered text.
-  const clean = (v: any) => String(v ?? '').replace(/[^\x09\x0A\x0D\x20-\xFF]/g, ' ');
+  const clean = cleanPdfText;
   doc.fillColor('#df2635').fontSize(25).text('DiagAssist');
   doc.fillColor('#17202d').fontSize(18).text(kind === 'receipt' ? 'Reçu de paiement' : kind === 'entretien' ? 'Rapport d’entretien' : 'Rapport de diagnostic');
   doc.moveDown().fontSize(10).text(`Référence : ${b.reference}`);
