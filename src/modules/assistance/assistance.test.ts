@@ -15,6 +15,7 @@ const sessions = new Map<string, { phone: string; plan: string; createdAt: numbe
 const admins = new Set<string>(["+2250100000000"]);
 const sent: { to: string; msg: string }[] = [];
 const subscribed = new Set<string>(); // mécaniciens à jour de leur abonnement
+let jekoCalls = 0, loseJekoResponse = false;
 let jekoStatus = "pending"; // statut renvoyé par le faux Jèko lors d'une réconciliation
 const tokenFor = (phone: string) => { const t = crypto.randomBytes(8).toString("hex"); sessions.set(t, { phone, plan: "premium", createdAt: Date.now() }); return t; };
 const requireAuth = (req: any, res: any, next: any) => {
@@ -43,7 +44,7 @@ async function main() {
     app, pool, requireAuth, requireAdminAuth, sessions, isAdminPhone: (p) => admins.has(p),
     getDirectory: () => directory as any, getOrigin: () => "http://x",
     isProSubscribed: (phone) => subscribed.has(phone),
-    jeko: { isConfigured: () => true, create: async (p) => ({ id: "jk-" + p.reference, redirectUrl: "http://pay/" + p.reference }), fetchStatus: async () => jekoStatus },
+    jeko: { isConfigured: () => true, create: async (p) => { jekoCalls++; await new Promise(resolve => setTimeout(resolve, 100)); if (loseJekoResponse) throw new Error("Réponse réseau perdue"); return { id: "jk-" + p.reference, redirectUrl: "http://pay/" + p.reference }; }, fetchStatus: async () => jekoStatus },
     sendWhatsApp: async (to, msg) => { sent.push({ to, msg }); },
     analyze: async () => "Piste : démarreur ou batterie (à vérifier)",
   });
@@ -287,12 +288,26 @@ async function main() {
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "especes" })).status, 400);
   assert.deepEqual((await api(T.client, "GET", "/api/assistance/status")).body.paymentMethods, ["wave", "orange", "mtn", "moov"]);
   assert.equal((await api(T.admin, "GET", "/api/admin/assistance/settings")).body.settings.commission_pct, 10);
-  const pay1 = await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave", amount: 1 });
+  const callsBefore = jekoCalls;
+  const simultaneous = await Promise.all([
+    api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave", amount: 1 }),
+    api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave", amount: 1 })
+  ]);
+  assert.equal(jekoCalls - callsBefore, 1);
+  assert.equal(simultaneous.filter(x => x.status === 200).length, 1);
+  assert.equal(simultaneous.find(x => x.status === 409)?.body.code, "PAYMENT_PENDING");
+  const pay1 = simultaneous.find(x => x.status === 200)!;
   assert.equal(pay1.status, 200, JSON.stringify(pay1.body));
   const ref1 = pay1.body.reference;
   assert.match(ref1, /^dgas-/);
   assert.equal((await pool.query("SELECT amount FROM assistance_payments WHERE reference=$1", [ref1])).rows[0].amount, total); // jamais le montant du client
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).body.reference, ref1); // idempotent
+  await pool.query("UPDATE assistance_payments SET created_at=$2 WHERE reference=$1", [ref1, Date.now() - 30 * 60000]);
+  assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "orange" })).body.code, "PAYMENT_PENDING");
+  assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).body.reference, ref1);
+  assert.equal(jekoCalls - callsBefore, 1);
+  assert.equal(await core.handleJekoWebhook(ref1, "pending", {}), true);
+  assert.equal((await pool.query("SELECT status FROM assistance_payments WHERE reference=$1", [ref1])).rows[0].status, "en_attente");
   assert.equal(await core.handleJekoWebhook(ref1, "success", { amount: { amount: 123 } }), true); // montant faux : ignoré
   assert.equal((await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body.request.paymentStatus, "en_attente");
   assert.equal(await core.handleJekoWebhook("dgas-inconnu", "success", {}), false);
@@ -308,6 +323,7 @@ async function main() {
   assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_events WHERE request_id=$1 AND type='paiement_confirme'", [reqId])).rows[0].n, 1);
   d = (await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body;
   assert.equal(d.request.paymentStatus, "paye");
+  assert.equal((await notifsOf(winner, "paiement_recu")).filter(x => x.request_id === reqId).length, 1);
   assert.equal(d.allowed.pay, false);
   assert.equal(JSON.stringify(d).includes("commission"), false); // le client ne voit pas la commission
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).status, 409);
@@ -326,6 +342,7 @@ async function main() {
   assert.equal((await api(T.admin, "GET", "/api/admin/assistance/payments")).body.payments[0].payout_status, "reverse");
   dash = (await api(T.admin, "GET", "/api/admin/assistance/dashboard")).body.dashboard.payments;
   assert.equal(dash.toReverse, 0); assert.equal(dash.reversed, proNet);
+  ok("Protection paiement : deux clics = un appel Jèko ; attente >30 min et statut pending ne permettent pas un second lien ; notification unique");
   ok(`Paiement Jèko au prix de l'offre retenue (${total}) : webhook idempotent, commission 10 % (${commission}), reversement admin`);
 
   // 18. Avis une fois ; le partage de position s'arrête quand il n'est plus nécessaire
@@ -537,6 +554,17 @@ async function main() {
   cd = (await api(T.client, "GET", `/api/assistance/requests/${aId}`)).body;
   assert.equal(cd.request.amountAgreed, 18000); assert.equal(cd.request.tariff, 15000); assert.equal(cd.allowed.pay, true);
   assert.equal((await api(T.admin, "PUT", "/api/admin/assistance/settings", { commission_pct: 20 })).status, 200);
+  const callsBefore2 = jekoCalls;
+  loseJekoResponse = true;
+  const lostPayment = await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "orange", payerPhone: "0700000001" });
+  assert.equal(lostPayment.status, 503); assert.equal(lostPayment.body.code, "PAYMENT_REVIEW");
+  const reserved = (await pool.query("SELECT * FROM assistance_payments WHERE request_id=$1", [aId])).rows[0];
+  assert.equal(reserved.status, "en_attente"); assert.equal(reserved.provider_ref, null);
+  loseJekoResponse = false;
+  assert.equal((await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "wave" })).body.code, "PAYMENT_PENDING");
+  assert.equal(jekoCalls - callsBefore2, 1);
+  // Le prestataire confirme ensuite un échec définitif de la première référence ; un nouveau paiement est permis.
+  assert.equal(await core.handleJekoWebhook(reserved.reference, "failed", {amount:{amount:1800000}}), true);
   const pay2 = await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "orange", payerPhone: "0700000001" });
   assert.equal(pay2.status, 200);
   jekoStatus = "success";
@@ -547,6 +575,7 @@ async function main() {
   earn = (await api(T.pro1, "GET", "/api/assistance/pro/earnings")).body;
   assert.equal(earn.toReceive, 14400); assert.equal(earn.commissionPct, 20);
   jekoStatus = "pending";
+  ok("Réponse réseau perdue : référence conservée, deuxième paiement refusé ; réessai permis après échec définitif.");
   ok("Atelier : « Je pars », arrivée, prix de l'offre (18000, tarif affiché 15000 pour référence), commission 20 % (3600)");
 
   // 28. Affectation manuelle (admin) en atelier : amount_due = tarif, visite « proposée » ; refus du client => retour en recherche
@@ -644,3 +673,4 @@ async function main() {
   await pool.end();
 }
 main().catch((e) => { console.error("ÉCHEC:", e); process.exit(1); });
+

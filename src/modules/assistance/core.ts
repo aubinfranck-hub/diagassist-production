@@ -972,37 +972,55 @@ export function createAssistanceCore(deps: CoreDeps) {
   // (webhook signé ou réconciliation auprès de Jèko, jamais par le client), la commission est calculée côté
   // serveur et le net est « à reverser » au mécanicien. Le montant vient toujours de la base (amount_due).
   async function startPayment(requestId: string, clientPhone: string, method: string, payerPhone: string | undefined, origin: string) {
-    const r = (await pool.query("SELECT * FROM assistance_requests WHERE id=$1", [requestId])).rows[0];
-    if (!r || r.client_phone !== clientPhone) throw new AssistanceError(404, "Demande introuvable.");
-    if (r.status !== "terminee") throw new AssistanceError(409, "Le paiement s'ouvre une fois l'intervention terminée.");
-    if (r.payment_status === "paye") throw new AssistanceError(409, "Cette intervention est déjà payée.");
-    if (!(r.amount_due > 0)) throw new AssistanceError(409, "Aucun montant à payer.");
     if (!(PAYMENT_METHODS as readonly string[]).includes(method)) throw new AssistanceError(400, "Moyen de paiement invalide (Wave, Orange Money, MTN MoMo ou Moov Money).");
-    if (!deps.jeko?.isConfigured()) throw new AssistanceError(503, "Le paiement en ligne n'est pas encore activé. Réessayez plus tard.", "PAYMENT_NOT_CONFIGURED");
-    const recent = (await pool.query(`SELECT * FROM assistance_payments WHERE request_id=$1 AND status='en_attente' AND provider='jeko' AND created_at > $2 ORDER BY created_at DESC LIMIT 1`, [requestId, Date.now() - 10 * 60000])).rows[0];
-    if (recent && recent.method === method && recent.redirect_url) return { reference: recent.reference, redirectUrl: recent.redirect_url, paymentStatus: "en_attente" };
-    if (recent) throw new AssistanceError(409, "Un paiement est déjà en cours. Patientez quelques minutes avant de changer de moyen.");
-    const reference = `dgas-${requestId}-${crypto.randomBytes(4).toString("hex")}`;
-    const created = await deps.jeko.create({
-      reference, amountXof: r.amount_due, paymentMethod: method,
-      payerPhone: payerPhone ? normalizePhone(payerPhone) : undefined,
-      successUrl: `${origin}/?assistance=${encodeURIComponent(requestId)}&payment=return`,
-      errorUrl: `${origin}/?assistance=${encodeURIComponent(requestId)}&payment=return`,
-    });
-    const now = Date.now();
-    await tx(async (c) => {
-      await c.query(`UPDATE assistance_payments SET status='annule', updated_at=$2 WHERE request_id=$1 AND status='en_attente'`, [requestId, now]);
+    // Réserver la référence avant l'appel externe. Deux clics concurrents ne doivent jamais créer deux paiements.
+    // Une réponse réseau perdue n'est pas un échec confirmé : conserver la référence pour contrôle administratif.
+    const reservation = await tx(async (c) => {
+      const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
+      if (!r || r.client_phone !== clientPhone) throw new AssistanceError(404, "Demande introuvable.");
+      if (r.status !== "terminee") throw new AssistanceError(409, "Le paiement s'ouvre une fois l'intervention terminée.");
+      if (r.payment_status === "paye") throw new AssistanceError(409, "Cette intervention est déjà payée.");
+      if (!(r.amount_due > 0)) throw new AssistanceError(409, "Aucun montant à payer.");
+      if (!deps.jeko?.isConfigured()) throw new AssistanceError(503, "Le paiement en ligne n'est pas encore activé. Réessayez plus tard.", "PAYMENT_NOT_CONFIGURED");
+      const pending = (await c.query(`SELECT * FROM assistance_payments WHERE request_id=$1 AND status='en_attente' AND provider='jeko' ORDER BY created_at DESC LIMIT 1`, [requestId])).rows[0];
+      if (pending && pending.method === method && pending.redirect_url) return { existing: true as const, reference: pending.reference, redirectUrl: pending.redirect_url };
+      if (pending) throw new AssistanceError(409, "Un paiement attend confirmation. Vérifiez le paiement existant avant de réessayer.", "PAYMENT_PENDING");
+      // Une ancienne référence annulée localement peut encore être encaissée par le prestataire.
+      const unresolved = (await c.query(`SELECT 1 FROM assistance_payments WHERE request_id=$1 AND status='annule' AND provider='jeko' LIMIT 1`, [requestId])).rowCount;
+      if (unresolved) throw new AssistanceError(409, "Un ancien paiement doit être vérifié par DiagAssist avant tout nouveau règlement.", "PAYMENT_REVIEW");
+      const reference = `dgas-${requestId}-${crypto.randomBytes(4).toString("hex")}`;
+      const now = Date.now();
       await c.query(
-        `INSERT INTO assistance_payments (reference, request_id, payer_phone, pro_phone, method, provider, amount, status, provider_ref, redirect_url, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'jeko',$6,'en_attente',$7,$8,$9,$9)`,
-        [reference, requestId, clientPhone, r.assigned_phone, method, r.amount_due, created.id || null, created.redirectUrl || null, now]
+        `INSERT INTO assistance_payments (reference, request_id, payer_phone, pro_phone, method, provider, amount, status, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'jeko',$6,'en_attente',$7,$7)`,
+        [reference, requestId, clientPhone, r.assigned_phone, method, r.amount_due, now]
       );
-      await c.query(`UPDATE assistance_requests SET payment_status='en_attente', updated_at=$2 WHERE id=$1 AND payment_status<>'paye'`, [requestId, now]);
+      await c.query(`UPDATE assistance_requests SET payment_status='en_attente', updated_at=$2 WHERE id=$1`, [requestId, now]);
       await logEvent(c, requestId, clientPhone, "client", "paiement_initie", { meta: { reference, method, amount: r.amount_due } });
+      return { existing: false as const, reference, amount: Number(r.amount_due) };
     });
+    if (reservation.existing) return { reference: reservation.reference, redirectUrl: reservation.redirectUrl, paymentStatus: "en_attente" };
+    const { reference, amount } = reservation;
+    let created: { id?: string; redirectUrl?: string };
+    try {
+      created = await deps.jeko!.create({
+        reference, amountXof: amount, paymentMethod: method,
+        payerPhone: payerPhone ? normalizePhone(payerPhone) : undefined,
+        successUrl: `${origin}/?assistance=${encodeURIComponent(requestId)}&payment=return`,
+        errorUrl: `${origin}/?assistance=${encodeURIComponent(requestId)}&payment=return`,
+      });
+      await pool.query(`UPDATE assistance_payments SET provider_ref=COALESCE(provider_ref,$2), redirect_url=$3, updated_at=$4 WHERE reference=$1`,
+        [reference, created.id || null, created.redirectUrl || null, Date.now()]);
+    } catch (_error) {
+      // Ne jamais créer un nouveau lien sur une réponse perdue : le premier pourrait avoir été encaissé.
+      await logEvent(pool, requestId, clientPhone, "client", "paiement_a_verifier", { meta: { reference } }).catch(() => {});
+      throw new AssistanceError(503, "Le paiement doit être vérifié. Ne payez pas une seconde fois ; contactez DiagAssist si nécessaire.", "PAYMENT_REVIEW");
+    }
+    if (!created.redirectUrl) throw new AssistanceError(503, "Le lien de paiement est indisponible. Vérifiez ce paiement avant de réessayer.", "PAYMENT_REVIEW");
     return { reference, redirectUrl: created.redirectUrl, paymentStatus: "en_attente" };
   }
 
   async function applyPaymentResult(reference: string, outcome: "paye" | "echoue", by: string) {
+    let newlyAllocated = false;
     await tx(async (c) => {
       const p = (await c.query("SELECT * FROM assistance_payments WHERE reference=$1 FOR UPDATE", [reference])).rows[0];
       if (!p) return;
@@ -1015,6 +1033,7 @@ export function createAssistanceCore(deps: CoreDeps) {
           // Second règlement pour une intervention déjà payée : enregistré mais sans commission ni reversement (à rembourser).
           await c.query(`UPDATE assistance_payments SET status='paye', commission_pct=NULL, commission_amount=0, pro_amount=0, payout_status=NULL, confirmed_by=$2, updated_at=$3 WHERE reference=$1`, [reference, by, now]);
         } else {
+          newlyAllocated = true;
           const settings = await getSettings();
           const pct = Math.min(100, Math.max(0, Number(settings.commission_pct)));
           const commission = Math.round((p.amount * pct) / 100);
@@ -1035,7 +1054,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       }
     });
     const pay = (await pool.query("SELECT request_id, payer_phone, pro_phone, pro_amount, payout_status FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
-    if (pay && outcome === "paye" && pay.payout_status === "a_reverser") {
+    if (pay && newlyAllocated && outcome === "paye" && pay.payout_status === "a_reverser") {
       if (pay.pro_phone) await notify(pay.pro_phone, pay.request_id, "paiement_recu", "Paiement reçu", `Le client a réglé l'intervention : ${pay.pro_amount} F CFA vous seront reversés par DiagAssist.`, true);
       await notify(pay.payer_phone, pay.request_id, "paiement_confirme", "Paiement confirmé", "Merci, votre paiement est bien enregistré.");
     }
@@ -1059,13 +1078,13 @@ export function createAssistanceCore(deps: CoreDeps) {
     }
     const s = status.toLowerCase();
     if (s === "success" || s === "completed") await applyPaymentResult(reference, "paye", "jeko");
-    else await applyPaymentResult(reference, "echoue", "jeko");
+    else if (["error", "failed", "cancelled", "canceled"].includes(s)) await applyPaymentResult(reference, "echoue", "jeko");
     return true;
   }
 
   async function reconcilePayment(reference: string) {
     const p = (await pool.query("SELECT * FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
-    if (!p || p.status !== "en_attente" || p.provider !== "jeko" || !p.provider_ref || !deps.jeko?.isConfigured()) return;
+    if (!p || !["en_attente", "annule"].includes(p.status) || p.provider !== "jeko" || !p.provider_ref || !deps.jeko?.isConfigured()) return;
     try {
       const s = (await deps.jeko.fetchStatus(p.provider_ref)).toLowerCase();
       if (s === "success" || s === "completed") await applyPaymentResult(reference, "paye", "jeko");
@@ -1448,3 +1467,4 @@ export function createAssistanceCore(deps: CoreDeps) {
   };
 }
 export type AssistanceCore = ReturnType<typeof createAssistanceCore>;
+
