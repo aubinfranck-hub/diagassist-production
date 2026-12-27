@@ -6,6 +6,7 @@ import express from "express";
 import type { AddressInfo } from "net";
 import { Pool } from "pg";
 import { registerAssistance, initAssistance } from "./assistance.routes";
+import { fetchJekoPaymentRequest } from "../payments/jeko.routes";
 
 const url = process.env.ASSISTANCE_TEST_DATABASE_URL;
 if (!url) { console.log("ASSISTANCE_TEST_DATABASE_URL absent : test ignoré."); process.exit(0); }
@@ -733,6 +734,31 @@ async function main() {
   assert.equal(duplicate.pro_amount,0); assert.equal(duplicate.commission_amount,0);
   assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_events WHERE request_id=$1 AND type='double_paiement_detecte'",[aId])).rows[0].n,1);
   ok("Succès contradictoire après échec et règlement de remplacement : doublon visible et aucun deuxième reversement.");
+
+  // 39. Adaptateur réel, transport simulé : le magasin doit exactement correspondre.
+  const realFetch=globalThis.fetch;
+  const oldStore=process.env.JEKO_STORE_ID;
+  const oldKey=process.env.JEKO_API_KEY, oldKeyId=process.env.JEKO_API_KEY_ID;
+  const id=crypto.randomUUID();
+  process.env.JEKO_STORE_ID="store-test"; process.env.JEKO_API_KEY="simulated"; process.env.JEKO_API_KEY_ID="simulated";
+  let remoteStore="store-test";
+  try {
+    globalThis.fetch=async (input, init) => {
+      assert.equal(String(input),`https://api.jeko.africa/partner_api/payment_requests/${id}`);
+      assert.equal(init?.method??"GET","GET");
+      return new Response(JSON.stringify({id,storeId:remoteStore,reference:"reference-test",status:"error",errorReason:"FAILED",transaction:null}),{status:200});
+    };
+    const details=await fetchJekoPaymentRequest(id);
+    assert.deepEqual(details,{id,reference:"reference-test",status:"error",errorReason:"FAILED",amountCents:null,currency:null});
+    remoteStore="store-incorrect";
+    await assert.rejects(()=>fetchJekoPaymentRequest(id),/hors magasin/);
+  } finally {
+    globalThis.fetch=realFetch;
+    if(oldStore===undefined)delete process.env.JEKO_STORE_ID;else process.env.JEKO_STORE_ID=oldStore;
+    if(oldKey===undefined)delete process.env.JEKO_API_KEY;else process.env.JEKO_API_KEY=oldKey;
+    if(oldKeyId===undefined)delete process.env.JEKO_API_KEY_ID;else process.env.JEKO_API_KEY_ID=oldKeyId;
+  }
+  ok("Adaptateur Jèko : GET détaillé, erreur FAILED conservée, demande d’un autre magasin refusée.");
 
   console.log(`\n${n} scénarios OK`);
   srv.close();
