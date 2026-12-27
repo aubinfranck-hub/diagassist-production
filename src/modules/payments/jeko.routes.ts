@@ -60,6 +60,23 @@ export async function fetchJekoPaymentStatus(jekoId: string): Promise<string> {
   return String(data?.status || data?.transaction?.status || "").toLowerCase();
 }
 
+// Lecture détaillée pour la récupération d'une demande Assistance. Ne modifie aucune transaction.
+export async function fetchJekoPaymentRequest(jekoId: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jekoId)) throw new Error("Identifiant Jèko invalide.");
+  const response = await fetch(`${JEKO_API_BASE}/partner_api/payment_requests/${encodeURIComponent(jekoId)}`, {
+    headers: { "X-API-KEY": process.env.JEKO_API_KEY!, "X-API-KEY-ID": process.env.JEKO_API_KEY_ID! },
+  });
+  if (!response.ok) throw new Error("Demande Jèko non vérifiée.");
+  const data: any = await response.json();
+  if (data?.id !== jekoId || data?.storeId !== process.env.JEKO_STORE_ID) throw new Error("Demande Jèko hors magasin.");
+  return {
+    id: String(data.id), reference: String(data.reference || ""), status: String(data.status || "").toLowerCase(),
+    errorReason: data.errorReason == null ? null : String(data.errorReason),
+    amountCents: typeof data.transaction?.amount?.amount === "number" ? data.transaction.amount.amount : null,
+    currency: typeof data.transaction?.amount?.currency === "string" ? data.transaction.amount.currency : null,
+  };
+}
+
 type PendingPayment = {
   phone: string;
   plan: string;
@@ -489,3 +506,4 @@ export function registerJekoPayments(
     res.status(200).end();
   });
 }
+
