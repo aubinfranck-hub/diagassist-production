@@ -31,6 +31,8 @@ export type CoreDeps = {
     isConfigured: () => boolean;
     create: (p: { reference: string; amountXof: number; paymentMethod: string; payerPhone?: string; successUrl: string; errorUrl: string }) => Promise<{ id?: string; redirectUrl?: string }>;
     fetchStatus: (jekoId: string) => Promise<string>;
+    // L'adaptateur authentifié confirme le magasin, la référence et le statut réel.
+    fetchRequest?: (jekoId: string) => Promise<{ id: string; reference: string; status: string; errorReason: string | null; amountCents: number | null; currency: string | null }>;
   };
 };
 
@@ -1024,7 +1026,7 @@ export function createAssistanceCore(deps: CoreDeps) {
     await tx(async (c) => {
       const p = (await c.query("SELECT * FROM assistance_payments WHERE reference=$1 FOR UPDATE", [reference])).rows[0];
       if (!p) return;
-      if (!["en_attente", "annule"].includes(p.status)) return; // déjà traité : idempotent, pas de double traitement
+      if (!["en_attente", "annule"].includes(p.status) && !(outcome === "paye" && p.status === "echoue")) return; // succès tardif à comptabiliser, autres rejeux sans effet
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [p.request_id])).rows[0];
       const now = Date.now();
       if (outcome === "paye") {
@@ -1060,37 +1062,77 @@ export function createAssistanceCore(deps: CoreDeps) {
     }
   }
 
-  // Appelé par le webhook Jèko (signature déjà vérifiée par jeko.routes). Contrôle montant et identifiants.
+  // Webhook signé : Jèko TRANSACTION_COMPLETED ne signale pas les échecs.
+  // Ne jamais libérer un paiement en attente sur un statut de webhook négatif.
   async function handleJekoWebhook(reference: string, status: string, body: any): Promise<boolean> {
     const p = (await pool.query("SELECT * FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
     if (!p) return false;
-    if (p.provider !== "jeko") return true;
-    if (!["en_attente", "annule"].includes(p.status)) return true;
-    const webhookAmount = Number(body?.amount?.amount);
-    if (Number.isFinite(webhookAmount) && webhookAmount !== p.amount * 100) {
-      console.warn(`[ASSISTANCE][Webhook] Montant différent pour ${reference} : reçu=${webhookAmount}, attendu=${p.amount * 100}.`);
+    if (p.provider !== "jeko" || !["en_attente", "annule", "echoue"].includes(p.status)) return true;
+    if (!["success", "completed"].includes(status.toLowerCase())) return true;
+    const webhookAmount = body?.amount?.amount;
+    if (typeof webhookAmount !== "number" || webhookAmount !== p.amount * 100 || (body?.amount?.currency && body.amount.currency !== "XOF")) {
+      console.warn(`[ASSISTANCE][Webhook] Montant ou devise non vérifiés pour ${reference}.`);
       return true;
     }
+    if (body?.transactionType && !["payment", "PaymentRequest"].includes(body.transactionType)) return true;
+    if (body?.storeId && process.env.JEKO_STORE_ID && body.storeId !== process.env.JEKO_STORE_ID) return true;
     const jid = body?.transactionDetails?.id;
-    if (p.provider_ref && jid && String(jid) !== String(p.provider_ref)) {
-      console.warn(`[ASSISTANCE][Webhook] Identifiant Jèko différent pour ${reference}.`);
-      return true;
+    if (p.provider_ref && jid && String(jid) !== String(p.provider_ref)) return true;
+    if (body?.transactionDetails?.reference && body.transactionDetails.reference !== reference) return true;
+    // Succès tardif après une réponse de création perdue : conserver l'identifiant lorsqu'il est fourni.
+    if (jid) {
+      const attached = await pool.query(`UPDATE assistance_payments SET provider_ref=COALESCE(provider_ref,$2) WHERE reference=$1 AND (provider_ref IS NULL OR provider_ref=$2) RETURNING reference`, [reference, String(jid)]);
+      if (!attached.rowCount) return true;
     }
-    const s = status.toLowerCase();
-    if (s === "success" || s === "completed") await applyPaymentResult(reference, "paye", "jeko");
-    else if (["error", "failed", "cancelled", "canceled"].includes(s)) await applyPaymentResult(reference, "echoue", "jeko");
+    await applyPaymentResult(reference, "paye", "jeko");
     return true;
   }
 
-  async function reconcilePayment(reference: string) {
+  // Échec confirmé uniquement par la lecture de la demande chez Jèko.
+  // EXPIRED est conservé en revue manuelle : le flux direct peut encore aboutir
+  // lorsque l'opérateur attend déjà la validation du payeur.
+  async function verifyPaymentRequest(p: any, providerId: string, admin?: string) {
+    if (!deps.jeko?.isConfigured() || !deps.jeko.fetchRequest) throw new AssistanceError(503, "Vérification Jèko indisponible.", "PAYMENT_REVIEW");
+    let remote;
+    try { remote = await deps.jeko.fetchRequest(providerId); }
+    catch { throw new AssistanceError(409, "Demande Jèko non vérifiée. Ne relancez pas le paiement.", "PAYMENT_REVIEW"); }
+    if (remote.id !== providerId || remote.reference !== p.reference || (remote.amountCents != null && remote.amountCents !== Number(p.amount)*100) || (remote.currency != null && remote.currency !== "XOF")) {
+      throw new AssistanceError(409, "Cette demande Jèko ne correspond pas au paiement DiagAssist.", "PAYMENT_MISMATCH");
+    }
+    if (remote.status === "success" && (remote.amountCents !== Number(p.amount)*100 || remote.currency !== "XOF")) {
+      throw new AssistanceError(409, "Montant du paiement Jèko non vérifié.", "PAYMENT_REVIEW");
+    }
+    await tx(async c => {
+      const current = (await c.query("SELECT * FROM assistance_payments WHERE reference=$1 FOR UPDATE", [p.reference])).rows[0];
+      if (!current || (current.provider_ref && current.provider_ref !== providerId)) throw new AssistanceError(409, "Identifiant déjà associé à un autre paiement.", "PAYMENT_MISMATCH");
+      // Le numéro fourni n'est accepté qu'après contrôle du montant/référence dans la réponse authentifiée.
+      if (!current.provider_ref) {
+        await c.query(`UPDATE assistance_payments SET provider_ref=$2, updated_at=$3 WHERE reference=$1`, [p.reference, providerId, Date.now()]);
+        await logEvent(c, p.request_id, admin || "systeme", admin ? "admin" : "systeme", "paiement_identifiant_retrouve", { meta: { reference: p.reference, providerId } });
+      }
+    });
+    if (remote.status === "success") await applyPaymentResult(p.reference, "paye", "jeko");
+    else if (remote.status === "error" && remote.errorReason === "FAILED") await applyPaymentResult(p.reference, "echoue", "jeko");
+    const final = (await pool.query("SELECT status FROM assistance_payments WHERE reference=$1", [p.reference])).rows[0];
+    return { status: final?.status || "en_attente", requiresReview: remote.status === "error" && remote.errorReason !== "FAILED" };
+  }
+
+  async function reconcilePayment(reference: string, providerId?: string, admin?: string) {
     const p = (await pool.query("SELECT * FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
-    if (!p || !["en_attente", "annule"].includes(p.status) || p.provider !== "jeko" || !p.provider_ref || !deps.jeko?.isConfigured()) return;
-    try {
-      const s = (await deps.jeko.fetchStatus(p.provider_ref)).toLowerCase();
-      if (s === "success" || s === "completed") await applyPaymentResult(reference, "paye", "jeko");
-      else if (s === "error" || s === "failed") await applyPaymentResult(reference, "echoue", "jeko");
-    } catch (e: any) {
-      console.error("[ASSISTANCE] Réconciliation Jèko impossible:", e.message);
+    if (!p || p.provider !== "jeko") throw new AssistanceError(404, "Paiement introuvable.");
+    if (!["en_attente", "annule", "echoue"].includes(p.status)) return { status: p.status, requiresReview: false };
+    if (providerId && !admin) throw new AssistanceError(403, "Réservé à l’administration.");
+    if (providerId && p.provider_ref && providerId !== p.provider_ref) throw new AssistanceError(409, "Cet identifiant ne correspond pas au paiement.", "PAYMENT_MISMATCH");
+    const id = p.provider_ref || providerId;
+    if (!id) {
+      if (admin) throw new AssistanceError(409, "Identifiant Jèko absent : retrouvez-le avec la référence d’origine auprès de Jèko. N’ouvrez pas de second paiement.", "PAYMENT_REVIEW");
+      return { status: p.status, requiresReview: true };
+    }
+    try { return await verifyPaymentRequest(p, id, admin); }
+    catch (e: any) {
+      if (admin) throw e;
+      console.error("[ASSISTANCE] Réconciliation Jèko non confirmée:", e.message);
+      return { status: p.status, requiresReview: true };
     }
   }
 
@@ -1467,4 +1509,5 @@ export function createAssistanceCore(deps: CoreDeps) {
   };
 }
 export type AssistanceCore = ReturnType<typeof createAssistanceCore>;
+
 
