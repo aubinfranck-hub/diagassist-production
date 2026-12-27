@@ -544,7 +544,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
 
   // Paiements (Jèko), commissions, reversements
   app.get(A("/payments"), ...adm, wrap(async (_req, res) => {
-    const r = await core!.pool.query(`SELECT p.reference, p.request_id, p.payer_phone, p.pro_phone, pr.display_name AS pro_name, p.method, p.provider, p.amount, p.commission_pct, p.commission_amount, p.pro_amount, p.status, p.payout_status, p.payout_at, p.payout_by, p.confirmed_by, p.created_at, p.updated_at
+    const r = await core!.pool.query(`SELECT p.reference, p.request_id, p.payer_phone, p.pro_phone, pr.display_name AS pro_name, p.method, p.provider, p.amount, p.commission_pct, p.commission_amount, p.pro_amount, p.status, p.payout_status, p.payout_at, p.payout_by, p.confirmed_by, p.provider_ref, p.created_at, p.updated_at
       FROM assistance_payments p LEFT JOIN assistance_pros pr ON pr.phone=p.pro_phone ORDER BY p.created_at DESC LIMIT 300`);
     res.json({ success: true, payments: r.rows.map((p) => ({ ...p, payout_at: p.payout_at ? Number(p.payout_at) : null, created_at: Number(p.created_at), updated_at: Number(p.updated_at) })) });
   }));
@@ -553,8 +553,10 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
     res.json({ success: true });
   }));
   app.post(A("/payments/:reference/reconcile"), ...adm, writeLimiter, wrap(async (req, res) => {
-    await core!.reconcilePayment(String(req.params.reference));
-    res.json({ success: true });
+    const providerId = typeof req.body?.providerId === "string" ? req.body.providerId.trim() : undefined;
+    if (providerId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(providerId)) return res.status(400).json({ success: false, message: "Saisissez l’identifiant UUID Jèko de cette demande." });
+    const result = await core!.reconcilePayment(String(req.params.reference), providerId, adminActor(req));
+    res.json({ success: true, ...result });
   }));
 
   // Mise en avant payante : formules et réglages, liste des achats / offerts, offrir ou retirer.
@@ -605,3 +607,4 @@ export async function initAssistance(handle: ReturnType<typeof registerAssistanc
   handle.core.startWorker();
   console.log("[ASSISTANCE] Module prêt (schéma vérifié, affectation active).");
 }
+
