@@ -16,6 +16,8 @@ const admins = new Set<string>(["+2250100000000"]);
 const sent: { to: string; msg: string }[] = [];
 const subscribed = new Set<string>(); // mécaniciens à jour de leur abonnement
 let jekoCalls = 0, loseJekoResponse = false;
+let jekoErrorReason: string | null = null;
+const jekoRequests = new Map<string,{id:string;reference:string;amountCents:number;currency:string}>();
 let jekoStatus = "pending"; // statut renvoyé par le faux Jèko lors d'une réconciliation
 const tokenFor = (phone: string) => { const t = crypto.randomBytes(8).toString("hex"); sessions.set(t, { phone, plan: "premium", createdAt: Date.now() }); return t; };
 const requireAuth = (req: any, res: any, next: any) => {
@@ -44,7 +46,18 @@ async function main() {
     app, pool, requireAuth, requireAdminAuth, sessions, isAdminPhone: (p) => admins.has(p),
     getDirectory: () => directory as any, getOrigin: () => "http://x",
     isProSubscribed: (phone) => subscribed.has(phone),
-    jeko: { isConfigured: () => true, create: async (p) => { jekoCalls++; await new Promise(resolve => setTimeout(resolve, 100)); if (loseJekoResponse) throw new Error("Réponse réseau perdue"); return { id: "jk-" + p.reference, redirectUrl: "http://pay/" + p.reference }; }, fetchStatus: async () => jekoStatus },
+    jeko: { isConfigured: () => true, create: async (p) => {
+      jekoCalls++;
+      const id = loseJekoResponse ? crypto.randomUUID() : "jk-" + p.reference;
+      jekoRequests.set(id,{id,reference:p.reference,amountCents:p.amountXof*100,currency:"XOF"});
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (loseJekoResponse) throw new Error("Réponse réseau perdue après création chez Jèko");
+      return { id, redirectUrl: "http://pay/" + p.reference };
+    }, fetchStatus: async () => jekoStatus, fetchRequest: async (id) => {
+      const item=jekoRequests.get(id);
+      if(!item) throw new Error("404");
+      return {...item,status:jekoStatus,errorReason:jekoErrorReason};
+    } },
     sendWhatsApp: async (to, msg) => { sent.push({ to, msg }); },
     analyze: async () => "Piste : démarreur ou batterie (à vérifier)",
   });
@@ -563,8 +576,30 @@ async function main() {
   loseJekoResponse = false;
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "wave" })).body.code, "PAYMENT_PENDING");
   assert.equal(jekoCalls - callsBefore2, 1);
-  // Le prestataire confirme ensuite un échec définitif de la première référence ; un nouveau paiement est permis.
-  assert.equal(await core.handleJekoWebhook(reserved.reference, "failed", {amount:{amount:1800000}}), true);
+  // Jèko n'envoie jamais de webhook d'échec. Sans ID, le client reste bloqué même sur sa page de retour.
+  assert.equal((await api(T.client,"GET",`/api/assistance/requests/${aId}/payment`)).body.paymentStatus,"en_attente");
+  await core.handleJekoWebhook(reserved.reference,"failed",{amount:{amount:1800000}});
+  assert.equal((await pool.query("SELECT status FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0].status,"en_attente");
+  const recUrl=`/api/admin/assistance/payments/${reserved.reference}/reconcile`;
+  assert.equal((await api(T.admin,"POST",recUrl,{})).body.code,"PAYMENT_REVIEW");
+  const providerId = [...jekoRequests.values()].find(x=>x.reference===reserved.reference)!.id;
+  const wrongId = crypto.randomUUID();
+  jekoRequests.set(wrongId,{id:wrongId,reference:"autre-facture",amountCents:1800000,currency:"XOF"});
+  assert.equal((await api(T.client,"POST",recUrl,{providerId})).status,401);
+  assert.equal((await api(T.admin,"POST",recUrl,{providerId:wrongId})).body.code,"PAYMENT_MISMATCH");
+  assert.equal((await pool.query("SELECT provider_ref FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0].provider_ref,null);
+  // L'opérateur fournit l'ID retrouvé chez Jèko ; le serveur vérifie le rattachement avec GET, pas une déclaration manuelle.
+  let recovery=await api(T.admin,"POST",recUrl,{providerId});
+  assert.equal(recovery.status,200); assert.equal(recovery.body.status,"en_attente");
+  assert.equal((await pool.query("SELECT provider_ref FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0].provider_ref,providerId);
+  jekoStatus="error"; jekoErrorReason="EXPIRED";
+  recovery=await api(T.admin,"POST",recUrl,{});
+  assert.equal(recovery.body.status,"en_attente"); assert.equal(recovery.body.requiresReview,true);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${aId}/pay`,{method:"wave"})).body.code,"PAYMENT_PENDING");
+  jekoErrorReason="FAILED";
+  recovery=await api(T.admin,"POST",recUrl,{});
+  assert.equal(recovery.body.status,"echoue");
+  jekoStatus="pending"; jekoErrorReason=null;
   const pay2 = await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "orange", payerPhone: "0700000001" });
   assert.equal(pay2.status, 200);
   jekoStatus = "success";
@@ -575,7 +610,7 @@ async function main() {
   earn = (await api(T.pro1, "GET", "/api/assistance/pro/earnings")).body;
   assert.equal(earn.toReceive, 14400); assert.equal(earn.commissionPct, 20);
   jekoStatus = "pending";
-  ok("Réponse réseau perdue : référence conservée, deuxième paiement refusé ; réessai permis après échec définitif.");
+  ok("Réponse réseau perdue : ID récupéré par GET vérifié, faux ID refusé, expiration bloquée ; réessai après FAILED authentifié sans webhook.");
   ok("Atelier : « Je pars », arrivée, prix de l'offre (18000, tarif affiché 15000 pour référence), commission 20 % (3600)");
 
   // 28. Affectation manuelle (admin) en atelier : amount_due = tarif, visite « proposée » ; refus du client => retour en recherche
@@ -667,6 +702,37 @@ async function main() {
   assert.equal((await api(T.pro2, "GET", BOOST)).body.active, null);
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${cId}/cancel`, {})).status, 200);
   ok("Mise en avant : fermée par défaut, formules admin, paiement Jèko (montant serveur, idempotent, cumul), badge et tri recommandé, prix inchangés, offrir / retirer");
+
+  // 37. Succès tardif après perte de réponse : l'ID est absent en base, le webhook signé le récupère.
+  const lateId="AS-RECUP-LAST";
+  await pool.query(`INSERT INTO assistance_requests(id,client_phone,status,service,contact_phone,assigned_phone,amount_due,created_at,updated_at,completed_at) VALUES($1,$2,'terminee','mecanique',$2,$3,10000,$4,$4,$4)`,[lateId,CLIENT,PRO1,Date.now()]);
+  loseJekoResponse=true;
+  const lateCalls=jekoCalls;
+  const l=await api(T.client,"POST",`/api/assistance/requests/${lateId}/pay`,{method:"wave"});
+  assert.equal(l.body.code,"PAYMENT_REVIEW");
+  loseJekoResponse=false;
+  const late=(await pool.query("SELECT * FROM assistance_payments WHERE request_id=$1",[lateId])).rows[0];
+  const lateProvider=[...jekoRequests.values()].find(x=>x.reference===late.reference)!;
+  const wh={amount:{amount:1000000,currency:"XOF"},transactionType:"payment",transactionDetails:{id:lateProvider.id,reference:late.reference}};
+  assert.equal(await core.handleJekoWebhook(late.reference,"success",{...wh,amount:{amount:1,currency:"XOF"}}),true);
+  assert.equal((await pool.query("SELECT status FROM assistance_payments WHERE reference=$1",[late.reference])).rows[0].status,"en_attente");
+  assert.equal(await core.handleJekoWebhook(late.reference,"success",wh),true);
+  assert.equal(await core.handleJekoWebhook(late.reference,"success",wh),true);
+  const confirmed=(await pool.query("SELECT * FROM assistance_payments WHERE reference=$1",[late.reference])).rows[0];
+  assert.equal(confirmed.status,"paye"); assert.equal(confirmed.provider_ref,lateProvider.id);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${lateId}/pay`,{method:"wave"})).status,409);
+  assert.equal(jekoCalls-lateCalls,1);
+  assert.equal((await notifsOf(PRO1,"paiement_recu")).filter(x=>x.request_id===lateId).length,1);
+  ok("Succès tardif sans ID : montant contrôlé, référence liée, notification unique, aucune seconde tentative");
+
+  // Si un succès arrive après un FAILED puis un autre paiement déjà réussi,
+  // l'encaissement est visible pour réclamation, sans second reversement.
+  assert.equal(await core.handleJekoWebhook(reserved.reference,"success",{amount:{amount:1800000,currency:"XOF"},transactionType:"payment",transactionDetails:{id:providerId,reference:reserved.reference}}),true);
+  const duplicate=(await pool.query("SELECT status,payout_status,pro_amount,commission_amount FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0];
+  assert.equal(duplicate.status,"paye"); assert.equal(duplicate.payout_status,null);
+  assert.equal(duplicate.pro_amount,0); assert.equal(duplicate.commission_amount,0);
+  assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_events WHERE request_id=$1 AND type='double_paiement_detecte'",[aId])).rows[0].n,1);
+  ok("Succès contradictoire après échec et règlement de remplacement : doublon visible et aucun deuxième reversement.");
 
   console.log(`\n${n} scénarios OK`);
   srv.close();
