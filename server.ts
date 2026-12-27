@@ -16,7 +16,7 @@ import { catchAsyncRoutes, normalizePhone, sessionIsValid, SESSION_MAX_AGE_MS } 
 import { UsageStore } from "./src/modules/security/usageStore";
 import { registerScreening } from "./src/modules/screening/screening.routes";
 import { registerLocalAds } from "./src/modules/ads/ads.routes";
-import { registerJekoPayments, jekoIsConfigured, createJekoRedirectPayment, fetchJekoPaymentStatus, PLAN_PRICES_XOF } from "./src/modules/payments/jeko.routes";
+import { registerJekoPayments, jekoIsConfigured, createJekoRedirectPayment, fetchJekoPaymentStatus, fetchJekoPaymentRequest, PLAN_PRICES_XOF } from "./src/modules/payments/jeko.routes";
 import { registerManualPayments, DEFAULT_WAVE_PAY_LINK } from "./src/modules/payments/manual";
 import { registerAssistance, initAssistance } from "./src/modules/assistance/assistance.routes";
 import { canonicalPhone } from "./src/modules/assistance/core";
@@ -5781,7 +5781,7 @@ Directives pour ce tour :
     isAdminPhone: (phone: string) => !!userAccounts.get(phone)?.isAdmin,
     getDirectory: () => Array.from(mechanics.values()),
     sendWhatsApp: (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) ? sendShopWhatsApp : undefined,
-    jeko: { isConfigured: jekoIsConfigured, create: createJekoRedirectPayment, fetchStatus: fetchJekoPaymentStatus },
+    jeko: { isConfigured: jekoIsConfigured, create: createJekoRedirectPayment, fetchStatus: fetchJekoPaymentStatus, fetchRequest: fetchJekoPaymentRequest },
     // Droit d'accès : seuls les mécaniciens à jour de leur abonnement reçoivent des assistances.
     isProSubscribed: (phone: string) => {
       if (!userAccounts.has(phone)) return false;
