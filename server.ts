@@ -3,6 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { validateTabletGuide, TABLET_GUIDE_PROMPT } from "./src/modules/tablet-assist/guide";
+import { askQwenTabletGuide, qwenGuideConfig } from "./src/modules/tablet-assist/qwen";
 import { GoogleGenAI, Type, Modality, StartSensitivity, EndSensitivity } from "@google/genai";
 import dotenv from "dotenv";
 import twilio from "twilio";
@@ -2424,15 +2425,9 @@ async function startServer() {
     if (!userAccounts.get(req.session.phone)?.isAdmin) return res.status(403).json({ success:false, message:"Accès administrateur requis." });
     const body = validateTabletGuide(req.body);
     if (!body) return res.status(400).json({ success:false, message:"Capture JPEG et consentement explicite requis." });
-    if (!getGeminiKeys().length) return res.status(503).json({ success:false, message:"Gemini non configuré." });
     try {
-      const result = await getAIClient().models.generateContent({
-        model: "gemini-3.5-flash",
-        contents: [{ role:"user", parts:[{text:body.question || "Quelle prochaine étape de navigation sûre ?"}, {inlineData:{mimeType:body.mimeType,data:body.image}}] }],
-        config: { systemInstruction:TABLET_GUIDE_PROMPT, maxOutputTokens:512, temperature:0.2 },
-      });
-      const reply = result.text?.trim();
-      if (!reply) return res.status(503).json({ success:false, message:"Aucune suggestion disponible." });
+      if (!qwenGuideConfig()) return res.status(503).json({ success:false, message:"Qwen non configuré." });
+      const reply = await askQwenTabletGuide(body, TABLET_GUIDE_PROMPT);
       return res.json({ success:true, reply });
     } catch { return res.status(503).json({ success:false, message:"Analyse IA indisponible. Aucun contrôle effectué." }); }
   });

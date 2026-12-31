@@ -119,12 +119,12 @@ export function TabletAssistPanel({ askGuide, domain }: TabletAssistProps) {
     {!sharing && <div className="rounded-xl border border-dashed border-slate-600 p-7 text-center text-sm text-[#94a3b8]">Aucun écran partagé. Aucune donnée envoyée.</div>}
     {mode==='manual' && sharing && <p className="text-sm text-[#cbd5e1]">Aperçu local, sans transmission. Reprenez la fenêtre RustDesk pour cliquer et saisir du texte. Arrêtez aussi la session dans RustDesk quand vous avez fini.</p>}
     {mode==='guide' && <div className="space-y-3 rounded-xl border border-slate-700 p-4">
-      <h3 className="font-bold">IA : proposer une seule étape</h3>
+      <h3 className="font-bold">Qwen · assistance textuelle</h3>
       <button className={button} disabled={!sharing} onClick={capture}>Capturer cet écran</button>
       {frame && <><img src={frame} alt="Capture à vérifier avant transmission" className="max-h-80 rounded-lg object-contain"/>
         <label className="block text-sm">Question (facultative)<input className="mt-1 w-full rounded-lg border border-slate-600 bg-[#172033] p-2" maxLength={300} value={question} onChange={e=>setQuestion(e.target.value)}/></label>
-        <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consent} disabled={busy||!!reply} onChange={e=>setConsent(e.target.checked)}/> Cette capture est autorisée pour l'IA configurée et ne contient pas de mot de passe, donnée privée ou écran de paiement.</label>
-        <button className={primary} disabled={!consent||busy||!!reply} onClick={()=>void analyze()}>{busy?'Analyse…':'Analyser cette capture (1 appel IA)'}</button>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consent} disabled={busy||!!reply} onChange={e=>setConsent(e.target.checked)}/> J’autorise cette capture à être transmise à Qwen (Alibaba Cloud) et ne contient pas de mot de passe, donnée privée ou écran de paiement.</label>
+        <button className={primary} disabled={!consent||busy||!!reply} onClick={()=>void analyze()}>{busy?'Analyse…':'Analyser cette capture (1 appel Qwen)'}</button>
       </>}
       {reply && <div className="space-y-2 rounded-lg bg-[#1e293b] p-3">
         <p className="text-xs font-bold text-[#fca5a5]">Suggestion, pas une commande</p>

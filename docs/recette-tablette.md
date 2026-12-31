@@ -18,7 +18,7 @@ ni une intégration du protocole RustDesk dans le DOM.
 5. Dans la console, sélectionner uniquement la fenêtre RustDesk pour l'aperçu
    local (Chrome/Edge PC, pas le bureau entier ; aucun flux transmis au serveur).
 6. Mode IA : prendre une image, vérifier qu'elle ne contient pas de données
-   privées et confirmer la transmission à Gemini. Une seule demande explicite ;
+   privées et confirmer la transmission à Qwen (Alibaba Cloud). Une seule demande explicite ;
    pas de capture continue ni d'accès à la machine par le modèle.
    La suggestion est textuelle. Valider ou rejeter, puis exécuter manuellement
    uniquement si approprié. Aucune automatisation de clic ni d'action véhicule.
@@ -43,3 +43,10 @@ chiffré pour l’affichage direct, validation propriétaire de chaque session
 et contrôle humain des entrées. Étudier la politique Google Play et les
 limitations OEM ; ne pas injecter d’actions autonomes via AccessibilityService.
 Une intégration native de contrôle dans les applications n'est pas encore livrée.
+
+## Qwen API (mode texte, sans voix)
+- `TABLET_QWEN_API_KEY` : secret côté serveur uniquement, clé dédiée Model Studio. Ne pas envoyer dans un chat ni l'ajouter au JavaScript navigateur.
+- `TABLET_QWEN_BASE_URL` : hôte officiel Model Studio correspondant à sa clé ; par défaut Singapour, `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`. Pour Francfort, utiliser l'hôte de l'espace de travail `https://llm-xxx.eu-central-1.maas.aliyuncs.com/compatible-mode/v1`.
+- Modèle `qwen3.5-flash` ; une capture JPEG autorisée, une requête sans audio, sortie courte (256 tokens max) ; aucune relance ni basculement payant automatique. La clé doit être configurée et le quota validé avant recette réelle.
+- Le pilote ne modifie pas Gemini Live ou l'assistant général. Ne pas confondre avec une IA locale : les captures approuvées sont envoyées à Alibaba Cloud, soumises à ses conditions et à sa facturation.
+- [Documentation du modèle](https://www.alibabacloud.com/help/en/model-studio/qwen3-5-flash) · [Endpoints](https://www.alibabacloud.com/help/en/model-studio/base-url).
