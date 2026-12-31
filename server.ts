@@ -2,6 +2,8 @@ import express from "express";
 import { createServer as createHttpServer } from "node:http";
 import path from "path";
 import { createServer as createViteServer } from "vite";
+import { validateTabletGuide, TABLET_GUIDE_PROMPT } from "./src/modules/tablet-assist/guide";
+import { askQwenTabletGuide, qwenGuideConfig } from "./src/modules/tablet-assist/qwen";
 import { GoogleGenAI, Type, Modality, StartSensitivity, EndSensitivity } from "@google/genai";
 import dotenv from "dotenv";
 import twilio from "twilio";
@@ -2413,6 +2415,21 @@ async function startServer() {
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: "Trop de demandes. Veuillez réessayer dans quelques minutes." },
+  });
+
+  // Pilot: visual navigation only, one approved still image, never a remote command.
+  const tabletGuideLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false,
+    message: { success: false, message: "Limite d’analyses du pilote atteinte." } });
+  app.post("/api/admin/tablet-guide", requireAuth, tabletGuideLimiter, async (req: any, res) => {
+    res.set("Cache-Control", "no-store");
+    if (!userAccounts.get(req.session.phone)?.isAdmin) return res.status(403).json({ success:false, message:"Accès administrateur requis." });
+    const body = validateTabletGuide(req.body);
+    if (!body) return res.status(400).json({ success:false, message:"Capture JPEG et consentement explicite requis." });
+    try {
+      if (!qwenGuideConfig()) return res.status(503).json({ success:false, message:"Qwen non configuré." });
+      const reply = await askQwenTabletGuide(body, TABLET_GUIDE_PROMPT);
+      return res.json({ success:true, reply });
+    } catch { return res.status(503).json({ success:false, message:"Analyse IA indisponible. Aucun contrôle effectué." }); }
   });
 
   // API Route: Health Check

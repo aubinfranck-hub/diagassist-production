@@ -5,6 +5,7 @@ import {
   Sun, Moon, Monitor, Users, ShoppingBag, LifeBuoy, Car
 } from "lucide-react";
 
+import { TabletAssistPanel, type GuideRequest } from "./components/TabletAssistPanel";
 import DiagnosticForm from "./components/DiagnosticForm";
 import DiagnosisResultView from "./components/DiagnosisResultView";
 import DiagnosticChat from "./components/DiagnosticChat";
@@ -273,6 +274,7 @@ export default function App() {
   // Échéance réelle du forfait, fournie par le serveur (source de vérité — voir /api/user/status)
   const [planExpiresAt, setPlanExpiresAt] = useState<number | null>(null);
   // Compte administrateur ou non — l'onglet Admin n'est visible que si true (renvoyé par le serveur)
+  const [showTabletPilot, setShowTabletPilot] = useState(false);
   const [verifiedRole, setVerifiedRole] = useState<{ phone: string; token: string; admin: boolean }>();
   const activeToken = loggedInUser ? localStorage.getItem("auth_session_token") : null;
   const roleKnown = !!activeToken && verifiedRole?.phone === loggedInUser && verifiedRole?.token === activeToken;
@@ -1358,6 +1360,15 @@ export default function App() {
               <span><span className="block font-bold">Ouvrir HP-Web</span><span className="block text-sm text-slate-300">Schémas, procédures et données techniques</span></span>
               <ChevronRight aria-hidden="true" />
             </button><a href="/?tab=hpweb" target="_blank" rel="noopener noreferrer" className="inline-block px-1 text-sm text-red-300 underline">Ouvrir HP-Web dans un écran à côté</a></div>}
+            {isAdminAccount && activeTab === "diagnose" && <div className="mb-5 rounded-2xl border border-red-500/40 bg-slate-950 p-4 text-white">
+              <button type="button" className="font-bold" onClick={()=>setShowTabletPilot(v=>!v)}>{showTabletPilot?"Fermer":"Ouvrir"} le contrôle tablette · pilote</button>
+              {showTabletPilot && <div className="mt-4"><TabletAssistPanel domain="auto" askGuide={async (request:GuideRequest) => {
+                const response = await fetch("/api/admin/tablet-guide", { method:"POST", headers:{ "Content-Type":"application/json", "Authorization":`Bearer ${activeToken}` }, body:JSON.stringify(request) });
+                const data = await response.json().catch(()=>null);
+                if (!response.ok || typeof data?.reply !== "string") throw new Error("Analyse indisponible");
+                return data.reply;
+              }}/></div>}
+            </div>}
             {!isDriver && (activeTab === "diagnose" || activeTab === "live") && <VehicleVinCard />}
             {activeTab === "hpweb" && !roleKnown && <p role="status" className="text-sm text-slate-300">Vérification de la session…</p>}
             {isAdminAccount && (activeTab === "hpweb" || activeTab === "diagnose" || activeTab === "live") &&
