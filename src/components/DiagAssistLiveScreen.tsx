@@ -93,7 +93,7 @@ function cleanPhoneticText(text: string): string {
 interface DiagAssistLiveScreenProps {
   diagnosis: Diagnosis | null;
   chatHistory: ChatMessage[];
-  onSendMessage: (text: string, file?: string, mimeType?: string, fileName?: string) => Promise<void>;
+  onSendMessage: (text: string, file?: string, mimeType?: string, fileName?: string) => Promise<boolean>;
   isSendingChat: boolean;
   assistantName: string;
   isPremiumActive: boolean;
@@ -109,7 +109,7 @@ interface CaptureItem {
   id: string;
   kind: "image" | "video" | "file";
   url: string;
-  status: "envoi" | "ok";
+  status: "envoi" | "ok" | "erreur";
   base64?: string;
   mimeType?: string;
   fileName?: string;
@@ -437,7 +437,7 @@ export default function DiagAssistLiveScreen({
   useEffect(() => {
     if (isLiveActive && callState === "idle") {
       startLiveCallSession();
-    } else if (!isLiveActive && callState !== "idle") {
+    } else if (!isLiveActive && callState !== "idle" && !requestedRef.current) {
       stopLiveCallSession();
     }
   }, [isLiveActive]);
@@ -843,6 +843,8 @@ export default function DiagAssistLiveScreen({
             readyRef.current = false;
             providerEpochRef.current++;
             providerRef.current = null;
+            setCaptures(c => c.map(x => x.status === "envoi" ? {...x, status: "erreur"} : x));
+            setIsLiveActive(false);
             setLiveProvider(null);
             resumeHandleRef.current = null;
             stopAllAudioPlayback();
@@ -916,7 +918,7 @@ export default function DiagAssistLiveScreen({
           } else if (msg.type === "mediaAck") {
             setToast(msg.message || "Image reçue par le pont vocal.");
             if (typeof msg.captureId === "string") {
-              setCaptures(c => msg.status === "ok" ? c.map(x => x.id === msg.captureId ? { ...x, status: "ok" } : x) : c.filter(x => x.id !== msg.captureId));
+              setCaptures(c => c.map(x => x.id === msg.captureId ? {...x, status: msg.status === "ok" ? "ok" : "erreur"} : x));
             }
           } else if (msg.type === "error") {
             setToast(`Avertissement : ${msg.message}`);
@@ -927,6 +929,7 @@ export default function DiagAssistLiveScreen({
       };
 
       ws.onerror = (err) => {
+        if (generation !== callGenerationRef.current || wsRef.current !== ws) return;
         console.warn("WebSocket Live error:", err);
         // Ne pas lancer une deuxième voix locale ici : on attend onclose et sa reconnexion.
         setToast("Connexion vocale instable — reconnexion en cours...");
@@ -938,6 +941,7 @@ export default function DiagAssistLiveScreen({
           ![4001, 4008, 4009, 4010].includes(ev.code);
         readyRef.current = false;
         releaseLiveResources();
+        setIsLiveActive(false);
         if (shouldRetry) {
           reconnectAttemptsRef.current += 1;
           setCallState("connecting");
@@ -1013,7 +1017,7 @@ export default function DiagAssistLiveScreen({
     audioCtxOutputRef.current = null;
     stopSpeech();
     globalAdManager.setGeminiSpeakingStatus(false);
-    setCaptures(c => c.filter(x => x.status === "ok"));
+    setCaptures(c => c.map(x => x.status === "envoi" ? {...x, status: "erreur"} : x));
   };
   const endLiveCall = (message: string) => {
     requestedRef.current = false;
@@ -1103,7 +1107,7 @@ export default function DiagAssistLiveScreen({
     const wasLive = requestedRef.current;
     const reader = new FileReader();
     reader.onload = async () => {
-      if (wasLive && uploadEpoch !== providerEpochRef.current) { setToast("Moteur changé. Sélectionnez de nouveau la photo après connexion."); return; }
+      if (uploadEpoch !== providerEpochRef.current || wasLive !== requestedRef.current) { setToast("Moteur changé. Sélectionnez de nouveau la photo après connexion."); return; }
       const dataUrl = reader.result as string;
       const base64Data = dataUrl.split(",")[1];
 
@@ -1123,12 +1127,28 @@ export default function DiagAssistLiveScreen({
         // --- 1. SESSION LIVE ACTIVE ---
         // Send image via sendRealtimeInput without interrupting the Live session or changing state
         try {
-          await sendImageDuringLive(base64Data, mimeType, file.name, newItem.id);
+          if (kind !== "image") throw new Error("Seules les photos sont acceptées pendant le vocal.");
+          const bitmap = await createImageBitmap(file);
+          let jpeg: string;
+          try {
+            const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("Conversion JPEG indisponible.");
+            context.fillStyle = "#fff"; context.fillRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            jpeg = canvas.toDataURL("image/jpeg", 0.8).split(",")[1];
+          } finally { bitmap.close(); }
+          if (uploadEpoch !== providerEpochRef.current) throw new Error("Moteur changé.");
+          await sendImageDuringLive(jpeg, "image/jpeg", file.name, newItem.id);
+          window.setTimeout(() => setCaptures(c => c.map(x => x.id === newItem.id && x.status === "envoi" ? {...x, status: "erreur"} : x)), 45000);
           setToast("Image envoyée au pont ; confirmation attendue…");
         } catch (err) {
           console.error("Erreur lors de l'envoi de l'image à Gemini Live:", err);
           setToast(providerRef.current === "qwen" ? "Qwen : JPEG de moins de 550 Ko uniquement." : "Impossible d’envoyer la photo. Vérifiez la session.");
-          setCaptures((c) => c.filter((x) => x.id !== newItem.id));
+          setCaptures(c => c.map(x => x.id === newItem.id ? {...x, status: "erreur"} : x));
         }
       } else if (requestedRef.current) {
         setCaptures(c => c.filter(x => x.id !== newItem.id));
@@ -1137,12 +1157,13 @@ export default function DiagAssistLiveScreen({
         // --- 2. SESSION LIVE INACTIVE ---
         // Add image to initial context / chat history for upcoming call
         try {
-          await onSendMessage(
+          const accepted = await onSendMessage(
             `Fichier joint pour analyse : ${file.name}`,
             base64Data,
             mimeType,
             file.name
           );
+          if (!accepted) throw new Error("Photo non analysée.");
           setToast(`✓ Photo ajoutée au contexte initial (${file.name}).`);
           setCaptures((c) =>
             c.map((x) => (x.id === newItem.id ? { ...x, status: "ok" } : x))
@@ -1150,17 +1171,19 @@ export default function DiagAssistLiveScreen({
         } catch (err) {
           console.error("Erreur lors de l'envoi de l'image au contexte:", err);
           setToast("⚠️ Erreur lors de l'envoi du fichier.");
-          setCaptures((c) => c.filter((x) => x.id !== newItem.id));
+          setCaptures(c => c.map(x => x.id === newItem.id ? {...x, status: "erreur"} : x));
         }
       }
     };
 
+    reader.onerror = () => setToast("Lecture du fichier impossible.");
     reader.readAsDataURL(file);
   };
 
   const handleFiles = (fileList: FileList) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
+    if (files.length > 1 && !requestedRef.current) { setToast("En diagnostic écrit, envoyez une photo à la fois."); return; }
     files.forEach((file) => handleImageInput(file));
   };
 
@@ -1176,7 +1199,7 @@ export default function DiagAssistLiveScreen({
       wsRef.current.send(JSON.stringify({ type: "text", text }));
       setLiveTranscript((prev) => prev + (prev ? "\n" : "") + "Mécano: " + text);
     } else {
-      await onSendMessage(text);
+      if (!await onSendMessage(text)) setLiveInputText(text);
     }
   };
 
@@ -1885,6 +1908,8 @@ export default function DiagAssistLiveScreen({
               >
                 {c.status === "ok" ? (
                   <CheckCircle2 size={11} color={T.confirm} />
+                ) : c.status === "erreur" ? (
+                  <span aria-label="Échec de transmission" style={{color: "#ff8080"}}>!</span>
                 ) : (
                   <span
                     style={{

@@ -16,7 +16,7 @@ import { initElevenLabsClient } from "./IntegratedVoiceController";
 interface DiagnosticChatProps {
   diagnosis: Diagnosis;
   chatHistory: ChatMessage[];
-  onSendMessage: (text: string, file?: string, mimeType?: string, fileName?: string) => Promise<void>;
+  onSendMessage: (text: string, file?: string, mimeType?: string, fileName?: string) => Promise<boolean>;
   isSending: boolean;
 }
 
@@ -267,7 +267,7 @@ export default function DiagnosticChat({ diagnosis, chatHistory, onSendMessage, 
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chatHistory, isSending]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const textToSend = inputText.trim();
     if (!textToSend && !attachedFile) return;
@@ -285,15 +285,17 @@ export default function DiagnosticChat({ diagnosis, chatHistory, onSendMessage, 
       ? `Fichier joint pour analyse : ${attachedFile.fileName}` 
       : "");
 
-    onSendMessage(
+    const sent = await onSendMessage(
       finalMessage,
       attachedFile?.base64,
       attachedFile?.mimeType,
       attachedFile?.fileName
     );
 
-    setInputText("");
-    setAttachedFile(null);
+    if (sent) {
+      setInputText(current => current === textToSend ? "" : current);
+      setAttachedFile(current => current === attachedFile ? null : current);
+    }
     stopMessageAudio();
   };
 
