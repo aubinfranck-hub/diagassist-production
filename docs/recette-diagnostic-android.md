@@ -1,0 +1,11 @@
+# Recette de lancement — Diagnostic IA Android
+Sur environnement de recette, données fictives, aucun véhicule connecté. Ne jamais tester sur client réel/exécuter un actionneur automatiquement. Gemini seul reste défaut ; Qwen admin désactivé par défaut.
+
+1. Compte standard : ouvrir Vocal Live. Refuser microphone ; UI ne doit pas être active. Autoriser et réessayer. Compte standard ne voit pas le sélecteur Qwen.
+2. Gemini : vérifier démarrage, réponse à un symptôme (ex. tableau de bord fictif), transcription, interruption et reprise.
+3. Joindre deux photos **différentes**, PNG/JPEG successives : chacune convertie en JPEG, accusé de transmission par identifiant unique, réponse distincte à vérifier à l'écoute. L'accusé n'est pas une preuve d'analyse.
+4. Couper le réseau en cours d'appel : état en connexion, micro inactif, photo non confirmée en erreur. Deux tentatives maximum Gemini ; après épuisement, rappeler manuellement. Vérifier que raccrocher ferme les pistes micro.
+5. Chat écrit : texte simple, puis photo (une à la fois) ; simuler erreur 429, 503, expiration session et perte réseau. Pas de photo faussement confirmée ni envoi automatique du tour échoué ; l'utilisateur garde le brouillon et décide du nouvel essai.
+6. Admin, clé et workspace Alibaba vérifiés : autoriser explicitement Qwen. Tester Qwen seul en priorité (Gemini en secours), puis auto (Gemini → Qwen) avec une panne simulée. Confirmer un seul flux, pas de retransmission automatique d'une image ou de l'audio ; répéter la question. Qwen attend d'abord l'audio puis accepte JPEG <550 Ko, une par seconde. Refuser consentement : aucun appel fournisseur.
+7. Noter pour chaque moteur : version application/commit, Android/Chrome, réseau, heure UTC, délai signal connexion→confirmation, délai fin de question→premier audio, nombre de coupures, durée, coût effectivement facturé au relevé fournisseur (ne pas confondre estimation et facture), résultat de chaque question/photo. Cinq appels courts par moteur maximum initialement, budget autorisé à confirmer avant appel payé.
+8. Critères de sortie pilote : 5/5 réponses vocales audibles, 5/5 reconnexions ou arrêt explicite, aucune double émission ni faux actif, 2/2 photos comprises par moteur, 0 accès Qwen sans admin/consentement. En cas de défaut garder flag Qwen désactivé et ne pas déclarer la recette validée.

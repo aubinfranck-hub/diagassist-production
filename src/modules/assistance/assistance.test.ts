@@ -6,6 +6,7 @@ import express from "express";
 import type { AddressInfo } from "net";
 import { Pool } from "pg";
 import { registerAssistance, initAssistance } from "./assistance.routes";
+import { fetchJekoPaymentRequest } from "../payments/jeko.routes";
 
 const url = process.env.ASSISTANCE_TEST_DATABASE_URL;
 if (!url) { console.log("ASSISTANCE_TEST_DATABASE_URL absent : test ignoré."); process.exit(0); }
@@ -15,6 +16,9 @@ const sessions = new Map<string, { phone: string; plan: string; createdAt: numbe
 const admins = new Set<string>(["+2250100000000"]);
 const sent: { to: string; msg: string }[] = [];
 const subscribed = new Set<string>(); // mécaniciens à jour de leur abonnement
+let jekoCalls = 0, loseJekoResponse = false;
+let jekoErrorReason: string | null = null;
+const jekoRequests = new Map<string,{id:string;reference:string;amountCents:number;currency:string}>();
 let jekoStatus = "pending"; // statut renvoyé par le faux Jèko lors d'une réconciliation
 const tokenFor = (phone: string) => { const t = crypto.randomBytes(8).toString("hex"); sessions.set(t, { phone, plan: "premium", createdAt: Date.now() }); return t; };
 const requireAuth = (req: any, res: any, next: any) => {
@@ -43,7 +47,18 @@ async function main() {
     app, pool, requireAuth, requireAdminAuth, sessions, isAdminPhone: (p) => admins.has(p),
     getDirectory: () => directory as any, getOrigin: () => "http://x",
     isProSubscribed: (phone) => subscribed.has(phone),
-    jeko: { isConfigured: () => true, create: async (p) => ({ id: "jk-" + p.reference, redirectUrl: "http://pay/" + p.reference }), fetchStatus: async () => jekoStatus },
+    jeko: { isConfigured: () => true, create: async (p) => {
+      jekoCalls++;
+      const id = loseJekoResponse ? crypto.randomUUID() : "jk-" + p.reference;
+      jekoRequests.set(id,{id,reference:p.reference,amountCents:p.amountXof*100,currency:"XOF"});
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (loseJekoResponse) throw new Error("Réponse réseau perdue après création chez Jèko");
+      return { id, redirectUrl: "http://pay/" + p.reference };
+    }, fetchStatus: async () => jekoStatus, fetchRequest: async (id) => {
+      const item=jekoRequests.get(id);
+      if(!item) throw new Error("404");
+      return {...item,status:jekoStatus,errorReason:jekoErrorReason};
+    } },
     sendWhatsApp: async (to, msg) => { sent.push({ to, msg }); },
     analyze: async () => "Piste : démarreur ou batterie (à vérifier)",
   });
@@ -76,6 +91,13 @@ async function main() {
   let st = (await api(T.client, "GET", "/api/assistance/status")).body;
   assert.ok(st.services.every((s: any) => s.available === false));
   ok("Aucun service n'est actif sans professionnel validé compétent");
+
+  await pool.query("UPDATE assistance_services SET enabled=true WHERE code='remorquage'");
+  assert.ok(!(await api(T.client,"GET","/api/assistance/status")).body.services.some((x:any)=>x.code==="remorquage"));
+  assert.equal((await api(T.admin,"PATCH","/api/admin/assistance/services/remorquage",{enabled:true})).body.code,"TOWING_DISABLED");
+  const towing=await api(T.out,"POST","/api/assistance/requests",{service:"remorquage"});
+  assert.equal(towing.body.code,"TOWING_DISABLED");
+  ok("Remorquage interdit côté serveur même si la configuration est active");
 
   // 4. Validation admin (un par un), spécialités ajustées
   assert.equal((await api(T.pro1, "POST", "/api/admin/assistance/pros/+2250700000011/validate", {})).status, 401);
@@ -147,16 +169,18 @@ async function main() {
     assert.equal(r.status, 400); assert.equal(r.body.code, "BID_OUT_OF_RANGE"); assert.match(r.body.message, /entre 1 et 500000/);
   }
   assert.equal((await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 1500.5 })).status, 400);
-  assert.equal((await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 20000, etaMinutes: 0 })).status, 400);
-  assert.equal((await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 20000, etaMinutes: 241 })).status, 400);
-  assert.equal((await api(T.pro2, "POST", bidUrl(offers[0].id), { amount: 20000 })).status, 404); // l'offre d'un autre
-  assert.equal((await api(T.client, "POST", bidUrl(offers[0].id), { amount: 20000 })).status, 403); // un client n'est pas mécanicien
+  assert.equal((await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 20000, deposit: 6667, etaMinutes: 0 })).status, 400);
+  assert.equal((await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 20000, deposit: 6667, etaMinutes: 241 })).status, 400);
+  assert.equal((await api(T.pro2, "POST", bidUrl(offers[0].id), { amount: 20000, deposit: 6667 })).status, 404); // l'offre d'un autre
+  assert.equal((await api(T.client, "POST", bidUrl(offers[0].id), { amount: 20000, deposit: 6667 })).status, 403); // un client n'est pas mécanicien
   assert.equal((await api(T.pro1, "POST", `/api/assistance/pro/offers/${offers[0].id}/accept`)).status, 404); // l'ancien « premier qui accepte » n'existe plus
   assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_offers WHERE request_id=$1 AND bid_amount IS NOT NULL", [reqId])).rows[0].n, 0);
-  r = await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 30000, etaMinutes: 20 });
+  assert.equal((await api(T.pro1,"POST",bidUrl(offers[0].id),{amount:30000})).body.code,"DEPOSIT_INVALID");
+  assert.equal((await api(T.pro1,"POST",bidUrl(offers[0].id),{amount:30000,deposit:9999})).body.code,"DEPOSIT_INVALID");
+  r = await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 30000, deposit: 10000, etaMinutes: 20 });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.offer.status, "offre_envoyee"); assert.equal(r.body.offer.myBid.amount, 30000); assert.equal(r.body.offer.myBid.etaMinutes, 20);
-  r = await api(T.pro2, "POST", bidUrl(offers2[0].id), { amount: 25000 }); // ETA calculé
+  r = await api(T.pro2, "POST", bidUrl(offers2[0].id), { amount: 25000, deposit: 8334 }); // ETA calculé
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.ok(r.body.offer.myBid.etaMinutes >= 1 && r.body.offer.myBid.validUntil > Date.now());
   assert.equal((await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body.request.status, "recherche"); // reste en recherche
@@ -177,7 +201,7 @@ async function main() {
   assert.equal(nn.length, 2);
   assert.match(nn[0].body, /Nouvelle offre : 30000 F CFA, arrive dans ~20 min/);
   // Révision : un seul bid par offre, mise à jour en place
-  r = await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 22000, etaMinutes: 15 });
+  r = await api(T.pro1, "POST", bidUrl(offers[0].id), { amount: 22000, deposit: 7334, etaMinutes: 15 });
   assert.equal(r.status, 200);
   assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_offers WHERE request_id=$1 AND pro_phone=$2", [reqId, PRO1])).rows[0].n, 1);
   d = (await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body;
@@ -194,8 +218,9 @@ async function main() {
   assert.deepEqual(d.bids.map((b: any) => b.amount), [22000]);
   r = await api(T.client, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO2)}/select`);
   assert.equal(r.status, 409); assert.equal(r.body.code, "BID_EXPIRED");
-  assert.equal((await api(T.pro2, "POST", bidUrl(offerOf(PRO2)), { amount: 20000 })).status, 409); // plus de révision d'une offre expirée
+  assert.equal((await api(T.pro2, "POST", bidUrl(offerOf(PRO2)), { amount: 20000, deposit: 6667 })).status, 409); // plus de révision d'une offre expirée
   await pool.query("UPDATE assistance_offers SET bid_expires_at=$2 WHERE id=$1", [offerOf(PRO2), Date.now() + 300000]);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`,{amount:30000,deposit:10000})).body.code,"BID_CHANGED");
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`)).status, 404);
   assert.equal((await api(T.out, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`)).status, 404);
   assert.equal((await api(T.pro1, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`)).status, 404);
@@ -224,8 +249,8 @@ async function main() {
   assert.equal(offerStates.find((x) => x.pro_phone === loser).status, "annulee");
   d = (await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body;
   assert.equal(d.request.status, "affectee"); assert.equal(d.request.amountAgreed, winAmount); assert.deepEqual(d.bids, []); assert.equal(d.allowed.selectBid, false);
-  assert.equal((await api(loseTok, "POST", bidUrl(offerOf(loser)), { amount: 10000 })).body.code, "ALREADY_TAKEN");
-  assert.equal((await api(winTok, "POST", bidUrl(offerOf(winner)), { amount: 10000 })).body.code, "ALREADY_TAKEN");
+  assert.equal((await api(loseTok, "POST", bidUrl(offerOf(loser)), { amount: 10000, deposit: 3334 })).body.code, "ALREADY_TAKEN");
+  assert.equal((await api(winTok, "POST", bidUrl(offerOf(winner)), { amount: 10000, deposit: 3334 })).body.code, "ALREADY_TAKEN");
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(loser)}/select`)).status, 409);
   ok("4 sélections simultanées => une seule affectation, les autres 409 ; prix de l'offre retenue = montant convenu");
 
@@ -254,6 +279,40 @@ async function main() {
 
   // 16. Étapes dans l'ordre ; le prix est convenu : pas de devis initial requis ; suppléments soumis à l'accord du client
   assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "sur_place" })).status, 409);
+  const deposit = d.request.depositAmount;
+  assert.ok(deposit >= Math.ceil(winAmount/3));
+  assert.equal(m.allowed.enRoute, false);
+  assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "en_route" })).body.code, "DEPOSIT_REQUIRED");
+  const beforeDeposit = jekoCalls;
+  loseJekoResponse=true;
+  const lostDeposit=await api(T.client,"POST",`/api/assistance/requests/${reqId}/pay`,{method:"wave",amount:1});
+  loseJekoResponse=false;
+  assert.equal(lostDeposit.body.code,"PAYMENT_REVIEW");
+  const depositRow=(await pool.query("SELECT * FROM assistance_payments WHERE request_id=$1 AND purpose='deposit'",[reqId])).rows[0];
+  assert.equal(depositRow.amount,deposit);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/pay`,{method:"orange"})).body.code,"PAYMENT_PENDING");
+  assert.equal(jekoCalls-beforeDeposit,1);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/cancel`,{})).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(winTok,"POST",`/api/assistance/pro/missions/${reqId}/status`,{to:"en_route"})).body.code,"DEPOSIT_REQUIRED");
+  const depositProvider=[...jekoRequests.values()].find(x=>x.reference===depositRow.reference)!;
+  const depWH={amount:{amount:deposit*100,currency:"XOF"},transactionType:"payment",transactionDetails:{id:depositProvider.id,reference:depositRow.reference}};
+  assert.equal(await core.handleJekoWebhook(depositRow.reference,"success",{...depWH,amount:{amount:1,currency:"XOF"}}),true);
+  assert.equal((await api(T.client,"GET",`/api/assistance/requests/${reqId}`)).body.request.depositStatus,"en_attente");
+  await core.handleJekoWebhook(depositRow.reference,"success",depWH);
+  await core.handleJekoWebhook(depositRow.reference,"success",depWH);
+  assert.equal((await api(T.client,"GET",`/api/assistance/requests/${reqId}`)).body.request.depositStatus,"paye");
+  assert.equal((await api(winTok,"GET",`/api/assistance/pro/missions/${reqId}`)).body.allowed.enRoute,true);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/cancel`,{})).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/claims`,{kind:"annulation_acompte",message:"Demande de remboursement"})).status,200);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/claims`,{kind:"annulation_acompte",message:"Nouvelle demande de remboursement"})).status,200);
+  const claims=(await pool.query("SELECT * FROM assistance_claims WHERE request_id=$1 AND kind='annulation_acompte'",[reqId])).rows;
+  assert.equal(claims.length,1);
+  assert.equal((await api(winTok,"POST",`/api/assistance/pro/missions/${reqId}/status`,{to:"en_route"})).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(T.admin,"POST",`/api/admin/assistance/payments/${depositRow.reference}/payout`)).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(T.admin,"POST",`/api/admin/assistance/claims/${claims[0].id}/resolve`,{})).status,400);
+  assert.equal((await api(T.admin,"POST",`/api/admin/assistance/claims/${claims[0].id}/resolve`,{note:"Simulation : le client maintient sa mission, accord garage."})).status,200);
+  ok("Demande d’annulation avec acompte : unique, bloque le départ et reversement jusqu’à résolution documentée");
+  ok("Acompte serveur avant départ, réponse perdue sans double paiement, montant signé, rejeu idempotent, annulation bloquée pour résolution");
   assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "en_route" })).status, 200);
   assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "sur_place" })).status, 200);
   assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "en_intervention" })).status, 200);
@@ -276,44 +335,62 @@ async function main() {
   d = (await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body;
   assert.equal(d.request.amountAgreed, total);
   assert.equal(d.request.paymentStatus, "aucun");
+  assert.equal(d.request.balanceAmount, total-deposit);
   assert.equal(d.request.mode, "depannage");
   assert.equal(d.allowed.pay, true);
   ok(`Étapes ordonnées sans devis initial ; supplément refusé sans effet, supplément accepté : ${winAmount} + 10000 = ${total} XOF`);
 
   // 17. Paiement via Jèko avec le prix de l'offre retenue : montant serveur, webhook idempotent, commission 10 %, reversement admin
-  const commission = Math.round(total * 0.1), proNet = total - commission;
+  const balance = total-deposit;
+  const depositCommission = Math.round(deposit * 0.1), balanceCommission = Math.round(balance * 0.1);
+  const commission = depositCommission+balanceCommission, proNet = total - commission;
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).status, 404);
   assert.equal((await api(T.client2, "GET", `/api/assistance/requests/${reqId}/payment`)).status, 404);
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "especes" })).status, 400);
   assert.deepEqual((await api(T.client, "GET", "/api/assistance/status")).body.paymentMethods, ["wave", "orange", "mtn", "moov"]);
   assert.equal((await api(T.admin, "GET", "/api/admin/assistance/settings")).body.settings.commission_pct, 10);
-  const pay1 = await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave", amount: 1 });
+  const callsBefore = jekoCalls;
+  const simultaneous = await Promise.all([
+    api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave", amount: 1 }),
+    api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave", amount: 1 })
+  ]);
+  assert.equal(jekoCalls - callsBefore, 1);
+  assert.equal(simultaneous.filter(x => x.status === 200).length, 1);
+  assert.equal(simultaneous.find(x => x.status === 409)?.body.code, "PAYMENT_PENDING");
+  const pay1 = simultaneous.find(x => x.status === 200)!;
   assert.equal(pay1.status, 200, JSON.stringify(pay1.body));
   const ref1 = pay1.body.reference;
   assert.match(ref1, /^dgas-/);
-  assert.equal((await pool.query("SELECT amount FROM assistance_payments WHERE reference=$1", [ref1])).rows[0].amount, total); // jamais le montant du client
+  assert.equal((await pool.query("SELECT amount FROM assistance_payments WHERE reference=$1", [ref1])).rows[0].amount, balance); // jamais le montant du client
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).body.reference, ref1); // idempotent
+  await pool.query("UPDATE assistance_payments SET created_at=$2 WHERE reference=$1", [ref1, Date.now() - 30 * 60000]);
+  assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "orange" })).body.code, "PAYMENT_PENDING");
+  assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).body.reference, ref1);
+  assert.equal(jekoCalls - callsBefore, 1);
+  assert.equal(await core.handleJekoWebhook(ref1, "pending", {}), true);
+  assert.equal((await pool.query("SELECT status FROM assistance_payments WHERE reference=$1", [ref1])).rows[0].status, "en_attente");
   assert.equal(await core.handleJekoWebhook(ref1, "success", { amount: { amount: 123 } }), true); // montant faux : ignoré
   assert.equal((await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body.request.paymentStatus, "en_attente");
   assert.equal(await core.handleJekoWebhook("dgas-inconnu", "success", {}), false);
-  assert.equal(await core.handleJekoWebhook(ref1, "success", { amount: { amount: total * 100 }, transactionDetails: { id: "jk-" + ref1 } }), true);
-  assert.equal(await core.handleJekoWebhook(ref1, "success", { amount: { amount: total * 100 } }), true); // double webhook
+  assert.equal(await core.handleJekoWebhook(ref1, "success", { amount: { amount: balance * 100 }, transactionDetails: { id: "jk-" + ref1 } }), true);
+  assert.equal(await core.handleJekoWebhook(ref1, "success", { amount: { amount: balance * 100 } }), true); // double webhook
   assert.equal(await core.handleJekoWebhook(ref1, "failed", {}), true); // rejeu contradictoire sans effet
   p1 = (await pool.query("SELECT * FROM assistance_payments WHERE reference=$1", [ref1])).rows[0];
   assert.equal(p1.status, "paye");
-  assert.equal(p1.commission_amount, commission);
-  assert.equal(p1.pro_amount, proNet);
+  assert.equal(p1.commission_amount, balanceCommission);
+  assert.equal(p1.pro_amount, balance-balanceCommission);
   assert.equal(p1.payout_status, "a_reverser");
   assert.equal(p1.pro_phone, winner);
   assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_events WHERE request_id=$1 AND type='paiement_confirme'", [reqId])).rows[0].n, 1);
   d = (await api(T.client, "GET", `/api/assistance/requests/${reqId}`)).body;
   assert.equal(d.request.paymentStatus, "paye");
+  assert.equal((await notifsOf(winner, "paiement_recu")).filter(x => x.request_id === reqId).length, 1);
   assert.equal(d.allowed.pay, false);
   assert.equal(JSON.stringify(d).includes("commission"), false); // le client ne voit pas la commission
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).status, 409);
   earn = (await api(winTok, "GET", "/api/assistance/pro/earnings")).body;
   assert.equal(earn.paid, proNet); assert.equal(earn.toReceive, proNet); assert.equal(earn.received, 0); assert.equal(earn.commissionPct, 10);
-  assert.equal(earn.payments[0].commissionAmount, commission);
+  assert.equal(earn.payments.find((p:any)=>p.reference===ref1).commissionAmount, balanceCommission);
   assert.equal((await api(winTok, "GET", `/api/assistance/pro/missions/${reqId}`)).body.payment.payoutStatus, "a_reverser");
   assert.equal((await api(T.client, "GET", "/api/assistance/pro/earnings")).status, 403);
   dash = (await api(T.admin, "GET", "/api/admin/assistance/dashboard")).body.dashboard.payments;
@@ -321,11 +398,14 @@ async function main() {
   assert.equal((await api(winTok, "POST", `/api/admin/assistance/payments/${ref1}/payout`)).status, 401);
   assert.equal((await api(T.admin, "POST", `/api/admin/assistance/payments/${ref1}/payout`)).status, 200);
   assert.equal((await api(T.admin, "POST", `/api/admin/assistance/payments/${ref1}/payout`)).status, 409);
+  assert.equal((await api(T.admin, "POST", `/api/admin/assistance/payments/${depositRow.reference}/payout`)).status,200);
+  assert.equal((await api(T.admin, "POST", `/api/admin/assistance/payments/${depositRow.reference}/payout`)).status,409);
   earn = (await api(winTok, "GET", "/api/assistance/pro/earnings")).body;
   assert.equal(earn.toReceive, 0); assert.equal(earn.received, proNet);
   assert.equal((await api(T.admin, "GET", "/api/admin/assistance/payments")).body.payments[0].payout_status, "reverse");
   dash = (await api(T.admin, "GET", "/api/admin/assistance/dashboard")).body.dashboard.payments;
   assert.equal(dash.toReverse, 0); assert.equal(dash.reversed, proNet);
+  ok("Protection paiement : deux clics = un appel Jèko ; attente >30 min et statut pending ne permettent pas un second lien ; notification unique");
   ok(`Paiement Jèko au prix de l'offre retenue (${total}) : webhook idempotent, commission 10 % (${commission}), reversement admin`);
 
   // 18. Avis une fois ; le partage de position s'arrête quand il n'est plus nécessaire
@@ -342,7 +422,7 @@ async function main() {
   const id2 = r.body.id;
   assert.equal((await live(T.pro1)).length, 1);
   assert.equal((await live(T.pro2)).length, 1);
-  assert.equal((await api(T.pro1, "POST", bidUrl((await live(T.pro1))[0].id), { amount: 12000 })).status, 200);
+  assert.equal((await api(T.pro1, "POST", bidUrl((await live(T.pro1))[0].id), { amount: 12000, deposit: 4000 })).status, 200);
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${id2}/cancel`, { reason: "réparé" })).status, 200);
   assert.equal((await live(T.pro1)).length, 0);
   assert.equal((await live(T.pro2)).length, 0);
@@ -352,7 +432,7 @@ async function main() {
   // 20. Offres reçues mais toutes expirées sans choix => nouvelle vague, puis sans_disponibilite ; jamais de blocage
   r = await api(T.client2, "POST", "/api/assistance/requests", { ...base_req, position: { lat: 5.35, lng: -4.01, source: "carte", confirmed: true }, submit: true });
   const id3 = r.body.id;
-  assert.equal((await api(T.pro1, "POST", bidUrl((await live(T.pro1))[0].id), { amount: 18000 })).status, 200);
+  assert.equal((await api(T.pro1, "POST", bidUrl((await live(T.pro1))[0].id), { amount: 18000, deposit: 6000 })).status, 200);
   await pool.query("UPDATE assistance_offers SET expires_at=1 WHERE request_id=$1 AND status='envoyee'", [id3]); // l'autre mécanicien n'a pas répondu
   await core.dispatchTick();
   d = (await api(T.client2, "GET", `/api/assistance/requests/${id3}`)).body;
@@ -371,19 +451,19 @@ async function main() {
   await api(T.client2, "POST", `/api/assistance/requests/${id3}/retry`);
   const o = (await live(T.pro1))[0];
   await pool.query("UPDATE assistance_offers SET expires_at=1 WHERE id=$1", [o.id]);
-  r = await api(T.pro1, "POST", bidUrl(o.id), { amount: 15000 });
+  r = await api(T.pro1, "POST", bidUrl(o.id), { amount: 15000, deposit: 5000 });
   assert.equal(r.status, 409); assert.equal(r.body.code, "OFFER_EXPIRED");
   ok("Une proposition expirée est refusée");
 
   // 22. Pro non abonné : ne peut pas offrir ; abonnement perdu entre l'offre et le choix => 409 clair
   const o2 = (await live(T.pro2))[0];
   subscribed.delete(PRO2);
-  const rej = await api(T.pro2, "POST", bidUrl(o2.id), { amount: 15000 });
+  const rej = await api(T.pro2, "POST", bidUrl(o2.id), { amount: 15000, deposit: 5000 });
   assert.equal(rej.status, 403);
   assert.equal(rej.body.code, "SUBSCRIPTION_REQUIRED");
   assert.equal((await pool.query("SELECT bid_amount FROM assistance_offers WHERE id=$1", [o2.id])).rows[0].bid_amount, null);
   subscribed.add(PRO2);
-  assert.equal((await api(T.pro2, "POST", bidUrl(o2.id), { amount: 15000 })).status, 200);
+  assert.equal((await api(T.pro2, "POST", bidUrl(o2.id), { amount: 15000, deposit: 5000 })).status, 200);
   subscribed.delete(PRO2);
   r = await api(T.client2, "POST", `/api/assistance/requests/${id3}/bids/${o2.id}/select`);
   assert.equal(r.status, 409); assert.equal(r.body.code, "SUBSCRIPTION_REQUIRED"); assert.match(r.body.message, /abonnement/i);
@@ -394,7 +474,7 @@ async function main() {
 
   // 23. Choix du client vs réaffectation admin simultanés => une seule affectation active
   await pool.query("UPDATE assistance_offers SET status='envoyee', expires_at=$2 WHERE id=$1", [o.id, Date.now() + 60000]);
-  assert.equal((await api(T.pro1, "POST", bidUrl(o.id), { amount: 16000 })).status, 200);
+  assert.equal((await api(T.pro1, "POST", bidUrl(o.id), { amount: 16000, deposit: 5334 })).status, 200);
   const acc = await Promise.all([
     api(T.client2, "POST", `/api/assistance/requests/${id3}/bids/${o.id}/select`),
     api(T.admin, "POST", `/api/admin/assistance/requests/${id3}/assign`, { proPhone: PRO2 }),
@@ -481,12 +561,12 @@ async function main() {
   assert.deepEqual(ao1[0].range, { min: 7500, max: 22500 });
   assert.equal(ao1[0].tariff, 15000);
   assert.ok(!/Portail|0700000001|5\.35|-4\.01/.test(JSON.stringify(ao1[0])), JSON.stringify(ao1[0]));
-  assert.equal((await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 7499 })).body.code, "BID_OUT_OF_RANGE");
-  assert.equal((await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 22501 })).body.code, "BID_OUT_OF_RANGE");
+  assert.equal((await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 7499, deposit: 2500 })).body.code, "BID_OUT_OF_RANGE");
+  assert.equal((await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 22501, deposit: 7501 })).body.code, "BID_OUT_OF_RANGE");
   // Fourchette min/max explicite (réglage admin) prioritaire sur 50 % / 150 %
   assert.equal((await api(T.admin, "PUT", "/api/admin/assistance/settings", { tariffs: { mecanique: { indicatif: 15000, min: 10000, max: 20000 } } })).status, 200);
   assert.deepEqual((await live(T.pro1))[0].range, { min: 10000, max: 20000 });
-  assert.equal((await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 9999 })).body.code, "BID_OUT_OF_RANGE");
+  assert.equal((await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 9999, deposit: 3333 })).body.code, "BID_OUT_OF_RANGE");
   assert.equal((await api(T.admin, "PUT", "/api/admin/assistance/settings", { tariffs: { mecanique: { indicatif: 15000 } } })).status, 200);
   ok("Atelier : offre aux garages avec distance, sans position/repère/téléphone ; fourchette 50 %-150 % ou min/max admin");
 
@@ -499,13 +579,13 @@ async function main() {
   assert.equal((await api(T.admin, "PUT", "/api/admin/assistance/settings", { bid_valid_s: 600, tariffs: { mecanique: { indicatif: 15000, min: 8000, max: 25000 } } })).status, 200);
   sett = (await api(T.admin, "GET", "/api/admin/assistance/settings")).body.settings;
   assert.equal(sett.bid_valid_s, 600); assert.deepEqual(sett.tariffs.mecanique, { indicatif: 15000, min: 8000, max: 25000 });
-  r = await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 18000 }); // validité 600 s
+  r = await api(T.pro1, "POST", bidUrl(ao1[0].id), { amount: 18000, deposit: 6000 }); // validité 600 s
   assert.equal(r.status, 200);
   assert.ok(Math.abs(r.body.offer.myBid.validUntil - (Date.now() + 600000)) < 5000);
   ok("Réglages admin : bid_valid_s 30..3600, min ≤ max ≤ 1 000 000 validés ; validité de l'offre = bid_valid_s");
 
   // 26. Atelier : le choix du client vaut confirmation de visite (double accord) ; aucune position exacte côté pro
-  assert.equal((await api(T.pro2, "POST", bidUrl(ao2[0].id), { amount: 16000, etaMinutes: 30 })).status, 200);
+  assert.equal((await api(T.pro2, "POST", bidUrl(ao2[0].id), { amount: 16000, deposit: 5334, etaMinutes: 30 })).status, 200);
   cd = (await api(T.client, "GET", `/api/assistance/requests/${aId}`)).body;
   assert.deepEqual(cd.bids.map((b: any) => b.amount), [16000, 18000]);
   const gb = cd.bids.find((b: any) => b.amount === 18000);
@@ -537,6 +617,39 @@ async function main() {
   cd = (await api(T.client, "GET", `/api/assistance/requests/${aId}`)).body;
   assert.equal(cd.request.amountAgreed, 18000); assert.equal(cd.request.tariff, 15000); assert.equal(cd.allowed.pay, true);
   assert.equal((await api(T.admin, "PUT", "/api/admin/assistance/settings", { commission_pct: 20 })).status, 200);
+  const callsBefore2 = jekoCalls;
+  loseJekoResponse = true;
+  const lostPayment = await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "orange", payerPhone: "0700000001" });
+  assert.equal(lostPayment.status, 503); assert.equal(lostPayment.body.code, "PAYMENT_REVIEW");
+  const reserved = (await pool.query("SELECT * FROM assistance_payments WHERE request_id=$1", [aId])).rows[0];
+  assert.equal(reserved.status, "en_attente"); assert.equal(reserved.provider_ref, null);
+  loseJekoResponse = false;
+  assert.equal((await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "wave" })).body.code, "PAYMENT_PENDING");
+  assert.equal(jekoCalls - callsBefore2, 1);
+  // Jèko n'envoie jamais de webhook d'échec. Sans ID, le client reste bloqué même sur sa page de retour.
+  assert.equal((await api(T.client,"GET",`/api/assistance/requests/${aId}/payment`)).body.paymentStatus,"en_attente");
+  await core.handleJekoWebhook(reserved.reference,"failed",{amount:{amount:1800000}});
+  assert.equal((await pool.query("SELECT status FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0].status,"en_attente");
+  const recUrl=`/api/admin/assistance/payments/${reserved.reference}/reconcile`;
+  assert.equal((await api(T.admin,"POST",recUrl,{})).body.code,"PAYMENT_REVIEW");
+  const providerId = [...jekoRequests.values()].find(x=>x.reference===reserved.reference)!.id;
+  const wrongId = crypto.randomUUID();
+  jekoRequests.set(wrongId,{id:wrongId,reference:"autre-facture",amountCents:1800000,currency:"XOF"});
+  assert.equal((await api(T.client,"POST",recUrl,{providerId})).status,401);
+  assert.equal((await api(T.admin,"POST",recUrl,{providerId:wrongId})).body.code,"PAYMENT_MISMATCH");
+  assert.equal((await pool.query("SELECT provider_ref FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0].provider_ref,null);
+  // L'opérateur fournit l'ID retrouvé chez Jèko ; le serveur vérifie le rattachement avec GET, pas une déclaration manuelle.
+  let recovery=await api(T.admin,"POST",recUrl,{providerId});
+  assert.equal(recovery.status,200); assert.equal(recovery.body.status,"en_attente");
+  assert.equal((await pool.query("SELECT provider_ref FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0].provider_ref,providerId);
+  jekoStatus="error"; jekoErrorReason="EXPIRED";
+  recovery=await api(T.admin,"POST",recUrl,{});
+  assert.equal(recovery.body.status,"en_attente"); assert.equal(recovery.body.requiresReview,true);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${aId}/pay`,{method:"wave"})).body.code,"PAYMENT_PENDING");
+  jekoErrorReason="FAILED";
+  recovery=await api(T.admin,"POST",recUrl,{});
+  assert.equal(recovery.body.status,"echoue");
+  jekoStatus="pending"; jekoErrorReason=null;
   const pay2 = await api(T.client, "POST", `/api/assistance/requests/${aId}/pay`, { method: "orange", payerPhone: "0700000001" });
   assert.equal(pay2.status, 200);
   jekoStatus = "success";
@@ -547,6 +660,7 @@ async function main() {
   earn = (await api(T.pro1, "GET", "/api/assistance/pro/earnings")).body;
   assert.equal(earn.toReceive, 14400); assert.equal(earn.commissionPct, 20);
   jekoStatus = "pending";
+  ok("Réponse réseau perdue : ID récupéré par GET vérifié, faux ID refusé, expiration bloquée ; réessai après FAILED authentifié sans webhook.");
   ok("Atelier : « Je pars », arrivée, prix de l'offre (18000, tarif affiché 15000 pour référence), commission 20 % (3600)");
 
   // 28. Affectation manuelle (admin) en atelier : amount_due = tarif, visite « proposée » ; refus du client => retour en recherche
@@ -554,7 +668,7 @@ async function main() {
   const bId = r.body.id;
   const bo1 = await live(T.pro1);
   assert.equal(bo1.length, 1);
-  assert.equal((await api(T.pro1, "POST", bidUrl(bo1[0].id), { amount: 9000 })).status, 200);
+  assert.equal((await api(T.pro1, "POST", bidUrl(bo1[0].id), { amount: 9000, deposit: 3000 })).status, 200);
   assert.equal((await api(T.admin, "POST", `/api/admin/assistance/requests/${bId}/assign`, { proPhone: PRO1 })).status, 200);
   cd = (await api(T.client2, "GET", `/api/assistance/requests/${bId}`)).body;
   assert.equal(cd.request.visitStatus, "proposee"); assert.equal(cd.request.amountAgreed, 15000); // admin : montant = tarif affiché, pas l'offre
@@ -566,7 +680,7 @@ async function main() {
   assert.equal((await live(T.pro1)).length, 0);
   const bo2 = await live(T.pro2);
   assert.equal(bo2.length, 1);
-  assert.equal((await api(T.pro2, "POST", bidUrl(bo2[0].id), { amount: 17000 })).status, 200);
+  assert.equal((await api(T.pro2, "POST", bidUrl(bo2[0].id), { amount: 17000, deposit: 5667 })).status, 200);
   cd = (await api(T.client2, "GET", `/api/assistance/requests/${bId}`)).body;
   assert.equal(cd.bids.length, 1);
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${bId}/bids/${cd.bids[0].id}/select`)).status, 200);
@@ -618,8 +732,8 @@ async function main() {
   r = await api(T.client2, "POST", "/api/assistance/requests", { ...base_req, immobilised: false, position: posAtelier, submit: true });
   const cId = r.body.id;
   const co1 = await live(T.pro1), co2 = await live(T.pro2);
-  assert.equal((await api(T.pro1, "POST", bidUrl(co1[0].id), { amount: 17000 })).status, 200);
-  assert.equal((await api(T.pro2, "POST", bidUrl(co2[0].id), { amount: 11000 })).status, 200);
+  assert.equal((await api(T.pro1, "POST", bidUrl(co1[0].id), { amount: 17000, deposit: 5667 })).status, 200);
+  assert.equal((await api(T.pro2, "POST", bidUrl(co2[0].id), { amount: 11000, deposit: 3667 })).status, 200);
   cd = (await api(T.client2, "GET", `/api/assistance/requests/${cId}`)).body;
   assert.deepEqual(cd.bids.map((b: any) => [b.pro.boosted, b.amount]), [[true, 17000], [false, 11000]]);
   // Admin : réglage « en tête des offres » désactivé => ordre par prix, badge conservé
@@ -639,8 +753,65 @@ async function main() {
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${cId}/cancel`, {})).status, 200);
   ok("Mise en avant : fermée par défaut, formules admin, paiement Jèko (montant serveur, idempotent, cumul), badge et tri recommandé, prix inchangés, offrir / retirer");
 
+  // 37. Succès tardif après perte de réponse : l'ID est absent en base, le webhook signé le récupère.
+  const lateId="AS-RECUP-LAST";
+  await pool.query(`INSERT INTO assistance_requests(id,client_phone,status,service,contact_phone,assigned_phone,amount_due,created_at,updated_at,completed_at) VALUES($1,$2,'terminee','mecanique',$2,$3,10000,$4,$4,$4)`,[lateId,CLIENT,PRO1,Date.now()]);
+  loseJekoResponse=true;
+  const lateCalls=jekoCalls;
+  const l=await api(T.client,"POST",`/api/assistance/requests/${lateId}/pay`,{method:"wave"});
+  assert.equal(l.body.code,"PAYMENT_REVIEW");
+  loseJekoResponse=false;
+  const late=(await pool.query("SELECT * FROM assistance_payments WHERE request_id=$1",[lateId])).rows[0];
+  const lateProvider=[...jekoRequests.values()].find(x=>x.reference===late.reference)!;
+  const wh={amount:{amount:1000000,currency:"XOF"},transactionType:"payment",transactionDetails:{id:lateProvider.id,reference:late.reference}};
+  assert.equal(await core.handleJekoWebhook(late.reference,"success",{...wh,amount:{amount:1,currency:"XOF"}}),true);
+  assert.equal((await pool.query("SELECT status FROM assistance_payments WHERE reference=$1",[late.reference])).rows[0].status,"en_attente");
+  assert.equal(await core.handleJekoWebhook(late.reference,"success",wh),true);
+  assert.equal(await core.handleJekoWebhook(late.reference,"success",wh),true);
+  const confirmed=(await pool.query("SELECT * FROM assistance_payments WHERE reference=$1",[late.reference])).rows[0];
+  assert.equal(confirmed.status,"paye"); assert.equal(confirmed.provider_ref,lateProvider.id);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${lateId}/pay`,{method:"wave"})).status,409);
+  assert.equal(jekoCalls-lateCalls,1);
+  assert.equal((await notifsOf(PRO1,"paiement_recu")).filter(x=>x.request_id===lateId).length,1);
+  ok("Succès tardif sans ID : montant contrôlé, référence liée, notification unique, aucune seconde tentative");
+
+  // Si un succès arrive après un FAILED puis un autre paiement déjà réussi,
+  // l'encaissement est visible pour réclamation, sans second reversement.
+  assert.equal(await core.handleJekoWebhook(reserved.reference,"success",{amount:{amount:1800000,currency:"XOF"},transactionType:"payment",transactionDetails:{id:providerId,reference:reserved.reference}}),true);
+  const duplicate=(await pool.query("SELECT status,payout_status,pro_amount,commission_amount FROM assistance_payments WHERE reference=$1",[reserved.reference])).rows[0];
+  assert.equal(duplicate.status,"paye"); assert.equal(duplicate.payout_status,null);
+  assert.equal(duplicate.pro_amount,0); assert.equal(duplicate.commission_amount,0);
+  assert.equal((await pool.query("SELECT COUNT(*)::int n FROM assistance_events WHERE request_id=$1 AND type='double_paiement_detecte'",[aId])).rows[0].n,1);
+  ok("Succès contradictoire après échec et règlement de remplacement : doublon visible et aucun deuxième reversement.");
+
+  // 39. Adaptateur réel, transport simulé : le magasin doit exactement correspondre.
+  const realFetch=globalThis.fetch;
+  const oldStore=process.env.JEKO_STORE_ID;
+  const oldKey=process.env.JEKO_API_KEY, oldKeyId=process.env.JEKO_API_KEY_ID;
+  const id=crypto.randomUUID();
+  process.env.JEKO_STORE_ID="store-test"; process.env.JEKO_API_KEY="simulated"; process.env.JEKO_API_KEY_ID="simulated";
+  let remoteStore="store-test";
+  try {
+    globalThis.fetch=async (input, init) => {
+      assert.equal(String(input),`https://api.jeko.africa/partner_api/payment_requests/${id}`);
+      assert.equal(init?.method??"GET","GET");
+      return new Response(JSON.stringify({id,storeId:remoteStore,reference:"reference-test",status:"error",errorReason:"FAILED",transaction:null}),{status:200});
+    };
+    const details=await fetchJekoPaymentRequest(id);
+    assert.deepEqual(details,{id,reference:"reference-test",status:"error",errorReason:"FAILED",amountCents:null,currency:null});
+    remoteStore="store-incorrect";
+    await assert.rejects(()=>fetchJekoPaymentRequest(id),/hors magasin/);
+  } finally {
+    globalThis.fetch=realFetch;
+    if(oldStore===undefined)delete process.env.JEKO_STORE_ID;else process.env.JEKO_STORE_ID=oldStore;
+    if(oldKey===undefined)delete process.env.JEKO_API_KEY;else process.env.JEKO_API_KEY=oldKey;
+    if(oldKeyId===undefined)delete process.env.JEKO_API_KEY_ID;else process.env.JEKO_API_KEY_ID=oldKeyId;
+  }
+  ok("Adaptateur Jèko : GET détaillé, erreur FAILED conservée, demande d’un autre magasin refusée.");
+
   console.log(`\n${n} scénarios OK`);
   srv.close();
   await pool.end();
 }
 main().catch((e) => { console.error("ÉCHEC:", e); process.exit(1); });
+

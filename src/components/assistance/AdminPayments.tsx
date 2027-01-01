@@ -15,8 +15,14 @@ export default function AdminPayments() {
     if (r.ok) reload();
   };
   const reconcile = async (p: any) => {
-    if (!window.confirm("Interroger Jèko pour vérifier l'état réel de ce paiement ?")) return;
-    const r = await run(`rc${p.reference}`, `/payments/${encodeURIComponent(p.reference)}/reconcile`, "POST", {}, "Vérification faite.");
+    let providerId: string | undefined;
+    if (!p.provider_ref) {
+      const entry = window.prompt(`Retrouvez la demande dans Jèko avec la référence ${p.reference}. Saisissez son identifiant UUID exact. Sans preuve, laissez le paiement en attente.`);
+      if (!entry?.trim()) return;
+      providerId = entry.trim();
+    }
+    if (!window.confirm("Interroger Jèko pour vérifier l’état réel de ce paiement ?")) return;
+    const r = await run(`rc${p.reference}`, `/payments/${encodeURIComponent(p.reference)}/reconcile`, "POST", { providerId }, "Consultation effectuée. Vérifiez le statut affiché.");
     if (r.ok) reload();
   };
 
@@ -31,19 +37,22 @@ export default function AdminPayments() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-[11px] text-slate-400">{p.reference}</span>
                 <Badge status={p.status} />
-                {p.status === "paye" && <Badge status={p.payout_status} />}
+                <span className="text-xs font-bold text-slate-300">{p.purpose === "deposit" ? "Acompte déplacement" : "Solde"}</span>
+                {p.status === "paye" && p.payout_status && <Badge status={p.payout_status} />}
+                {p.status === "paye" && !p.payout_status && <span className="text-amber-300 text-xs font-bold">Encaissement à vérifier (doublon possible)</span>}
                 <span className="text-[11px] text-slate-400 ml-auto">{fmtDate(p.created_at)}</span>
               </div>
               <div className="grid sm:grid-cols-2 gap-x-6 gap-y-1 text-xs text-slate-300">
                 <p>Mécanicien : <b className="text-white">{p.pro_name || p.pro_phone || "—"}</b>{p.pro_name && p.pro_phone ? ` (${p.pro_phone})` : ""}</p>
                 <p>Client : {p.payer_phone || "—"} · Moyen : {p.method || "—"}</p>
-                <p>Brut payé : <b className="text-white">{fmtXof(p.amount)}</b></p>
+                <p>Montant : <b className="text-white">{fmtXof(p.amount)}</b></p>
                 <p>Commission ({p.commission_pct ?? "—"} %) : {fmtXof(p.commission_amount)}</p>
                 <p>Net pour le mécanicien : <b className="text-white">{fmtXof(p.pro_amount)}</b></p>
+                {p.provider_ref ? <p>ID Jèko : <span className="font-mono break-all">{p.provider_ref}</span></p> : p.status === "en_attente" && <p className="text-amber-300">Paiement à vérifier : identifiant Jèko manquant. Aucun nouveau lien.</p>}
                 {p.payout_at && <p>Reversé le {fmtDate(p.payout_at)}{p.payout_by ? ` par ${p.payout_by}` : ""}</p>}
               </div>
               <div className="flex flex-wrap gap-2">
-                {p.status === "paye" && p.payout_status !== "reverse" && (
+                {p.status === "paye" && p.payout_status === "a_reverser" && (
                   <button className={btnPrimary} disabled={!!busy} onClick={() => payout(p)}>{busy === `po${p.reference}` ? "…" : "Marquer reversé"}</button>
                 )}
                 {p.status !== "paye" && (
@@ -57,3 +66,4 @@ export default function AdminPayments() {
     </div>
   );
 }
+

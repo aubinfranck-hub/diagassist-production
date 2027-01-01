@@ -28,7 +28,7 @@ interface Offer {
   status?: "ouverte" | "offre_envoyee" | "retenue" | "non_retenue";
   canBid?: boolean;
   range?: BidRange | null;
-  myBid?: { amount: number; etaMinutes?: number | null; validUntil: number } | null;
+  myBid?: { amount: number; deposit?: number; etaMinutes?: number | null; validUntil: number } | null;
 }
 
 type Tab = "mission" | "gains" | "boost" | "profil" | "historique";
@@ -170,10 +170,10 @@ export default function MechanicSpace({ onBack, onUpgrade }: { onBack?: () => vo
     );
   };
 
-  const bid = async (o: Offer, amount: number, etaMinutes?: number): Promise<boolean> => {
+  const bid = async (o: Offer, amount: number, etaMinutes?: number, deposit?: number): Promise<boolean> => {
     setBusy(`o${o.id}`); setOfferMsg(""); setError("");
     try {
-      const d = await api<{ offer?: Offer }>(`/pro/offers/${o.id}/bid`, { body: etaMinutes ? { amount, etaMinutes } : { amount } });
+      const d = await api<{ offer?: Offer }>(`/pro/offers/${o.id}/bid`, { body: { amount, etaMinutes, deposit } });
       if (d?.offer) setOffers((p) => p.map((x) => (x.id === o.id ? { ...x, ...d.offer } : x)));
       await loadOffers();
       return true;
@@ -298,7 +298,7 @@ export default function MechanicSpace({ onBack, onUpgrade }: { onBack?: () => vo
                 <p className="text-sm text-slate-500 py-3 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Aucune offre pour le moment. Nous vous prévenons ici dès qu'un client a besoin de vous.</p>
               )}
               {offers.map((o) => (
-                <OfferCard key={o.id} offer={o} busy={busy === `o${o.id}`} onBid={(a, e) => bid(o, a, e)} onDecline={() => decline(o)} onOpenMission={() => void refreshAll()}
+                <OfferCard key={o.id} offer={o} busy={busy === `o${o.id}`} onBid={(a, e, d) => bid(o, a, e, d)} onDecline={() => decline(o)} onOpenMission={() => void refreshAll()}
                   onExpired={() => setOffers((p) => p.filter((x) => x.id !== o.id))} />
               ))}
             </div>
@@ -311,7 +311,7 @@ export default function MechanicSpace({ onBack, onUpgrade }: { onBack?: () => vo
 
 function OfferCard({
   offer, busy, onBid, onDecline, onExpired, onOpenMission,
-}: { offer: Offer; busy: boolean; onBid: (amount: number, eta?: number) => Promise<boolean>; onDecline: () => void; onExpired: () => void; onOpenMission: () => void }) {
+}: { offer: Offer; busy: boolean; onBid: (amount: number, eta?: number, deposit?: number) => Promise<boolean>; onDecline: () => void; onExpired: () => void; onOpenMission: () => void }) {
   const st = offer.status || "ouverte";
   const until = st === "offre_envoyee" && offer.myBid?.validUntil ? offer.myBid.validUntil : offer.expiresAt;
   const live = st === "ouverte" || st === "offre_envoyee";
@@ -368,7 +368,7 @@ function OfferCard({
           </p>
           <p className="text-xs text-slate-500">Le client paie via DiagAssist ; vous recevez le montant moins la commission.</p>
           {canBid && (
-            <BidForm range={offer.range} tariff={ref} busy={busy} submitLabel="Proposer mon prix" onSubmit={(a, e) => void onBid(a, e)} />
+            <BidForm requireDeposit={!atelier} initialDeposit={offer.myBid?.deposit} range={offer.range} tariff={ref} busy={busy} submitLabel="Proposer mon prix" onSubmit={(a, e, d) => void onBid(a, e, d)} />
           )}
           <button className={btnSecondary} disabled={busy} onClick={onDecline}><X className="w-5 h-5" /> Refuser</button>
         </>
@@ -382,9 +382,9 @@ function OfferCard({
             <p className="text-xs text-slate-400">Valable encore {mm}:{ss}</p>
           </div>
           {editing ? (
-            <BidForm range={offer.range} tariff={ref} initialAmount={offer.myBid?.amount} initialEta={offer.myBid?.etaMinutes} busy={busy}
+            <BidForm requireDeposit={!atelier} initialDeposit={offer.myBid?.deposit} range={offer.range} tariff={ref} initialAmount={offer.myBid?.amount} initialEta={offer.myBid?.etaMinutes} busy={busy}
               submitLabel="Réviser mon offre" onCancel={() => setEditing(false)}
-              onSubmit={async (a, e) => { if (await onBid(a, e)) setEditing(false); }} />
+              onSubmit={async (a, e, d) => { if (await onBid(a, e, d)) setEditing(false); }} />
           ) : (
             <div className="grid grid-cols-2 gap-3">
               <button className={btnSecondary} disabled={busy} onClick={() => setEditing(true)}>Réviser mon offre</button>

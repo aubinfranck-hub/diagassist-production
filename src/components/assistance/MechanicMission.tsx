@@ -30,6 +30,9 @@ export interface ProMission {
   visitStatus?: string;
   tariff?: number | null;
   amountAgreed?: number | null;
+  depositAmount?: number;
+  depositStatus?: string;
+  depositReview?: boolean;
   amount_due?: number | null;
   allowed?: { enRoute?: boolean; surPlace?: boolean; enIntervention?: boolean; terminer?: boolean; quote?: boolean; release?: boolean };
   payment?: {
@@ -140,8 +143,10 @@ export default function MechanicMission({
           </div>
         )}
 
+        {mission.depositReview && <p className="rounded-xl border border-amber-500/40 p-3 text-sm text-amber-300">Annulation demandée : arrêtez les nouvelles opérations dès que c’est sûr et contactez DiagAssist.</p>}
         {/* Étapes de la mission */}
         <div className="space-y-2 pt-1">
+          {!atelier && st === "affectee" && <p className="text-sm font-bold text-amber-300">{mission.depositReview ? "Annulation demandée. Ne partez pas et contactez DiagAssist." : mission.depositStatus === "paye" ? "Acompte confirmé, vous pouvez partir." : "Attendez la confirmation de l’acompte de déplacement avant de partir."}</p>}
           {!atelier && st === "affectee" && <button className={btnPrimary} disabled={!!busy || !can("enRoute")} onClick={() => setStatus("en_route")}>{busy === "en_route" && <Loader2 className="w-5 h-5 animate-spin" />} Je pars</button>}
           {!atelier && st === "en_route" && <button className={btnPrimary} disabled={!!busy || !can("surPlace")} onClick={() => setStatus("sur_place")}>{busy === "sur_place" && <Loader2 className="w-5 h-5 animate-spin" />} Je suis arrivé</button>}
           {atelier && awaitingClient && <button className={btnPrimary} disabled>En attente du client…</button>}

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { 
   Sparkles, ShieldCheck, AlertTriangle, Coins, HelpCircle, FileText,
   Settings, MessageSquare, Gauge, Info, ChevronRight, RefreshCw, Layers, Lock, Database, Radio, Wrench, Chrome,
@@ -494,6 +494,9 @@ export default function App() {
   // Chat follow-up states
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [isSendingChat, setIsSendingChat] = useState(false);
+  const chatInFlight = useRef(false);
+  const chatHistoryRef = useRef<ChatMessage[]>([]);
+  useEffect(() => { chatHistoryRef.current = chatHistory; }, [chatHistory]);
 
   // Session stats for live billing
   const [sessionCostUSD, setSessionCostUSD] = useState<number>(0);
@@ -650,15 +653,15 @@ export default function App() {
 
   // Trigger follow-up chat message
   const handleSendChatMessage = async (text: string, file?: string, mimeType?: string, fileName?: string) => {
-    if (isSendingChat) return;
+    if (chatInFlight.current) return false;
 
     if (!navigator.onLine) {
       alert("Erreur de connexion : Vous êtes actuellement hors ligne. Veuillez rétablir votre connexion internet pour pouvoir envoyer un message.");
-      return;
+      return false;
     }
 
     const userMsg: ChatMessage = {
-      id: Date.now().toString(),
+      id: crypto.randomUUID(),
       role: "user",
       text,
       timestamp: new Date(),
@@ -669,11 +672,13 @@ export default function App() {
 
     // Optimistically add user message to thread
     setChatHistory((prev) => [...prev, userMsg]);
+    chatInFlight.current = true;
     setIsSendingChat(true);
 
+    let completed = false;
     try {
       // Map history to the compact payload format expected by backend, preserving files
-      const compactHistory = chatHistory.map((h) => ({
+      const compactHistory = chatHistoryRef.current.slice(-30).map((h) => ({
         role: h.role,
         text: h.text,
         file: h.file,
@@ -694,6 +699,7 @@ export default function App() {
           file,
           mimeType,
         }),
+        signal: AbortSignal.timeout(90000),
       });
 
       if (response.status === 401) {
@@ -702,27 +708,27 @@ export default function App() {
         setLoggedInUser(null);
         localStorage.removeItem("auth_user_phone");
         localStorage.removeItem("auth_session_token");
-        return;
+        return false;
       }
 
       if (isCreditsExhausted(response)) {
         openCredits({ exhausted: true });
         creditsChanged();
-        return;
+        return false;
       }
 
       if (response.status === 403) {
         const data = await response.json().catch(() => ({}));
         alert(data.message || "Quota atteint pour votre forfait actuel.");
         setActiveTab("prices");
-        return;
+        return false;
       }
 
       const data = await response.json();
 
-      if (data.success) {
+      if (response.ok && data.success && typeof data.reply === "string" && data.reply.trim()) {
         const modelMsg: ChatMessage = {
-          id: (Date.now() + 1).toString(),
+          id: crypto.randomUUID(),
           role: "model",
           text: data.reply,
           timestamp: new Date(),
@@ -730,7 +736,8 @@ export default function App() {
           sources: data.sources,
         };
 
-        setChatHistory((prev) => [...prev, modelMsg]);
+        chatHistoryRef.current = [...chatHistoryRef.current.filter(h => h.id !== userMsg.id), userMsg, modelMsg];
+        setChatHistory(chatHistoryRef.current);
 
         // Increment session billing trackers
         setSessionCostUSD((prev) => prev + data.apiUsage.estimatedCostUSD);
@@ -751,13 +758,22 @@ export default function App() {
           },
           ...prev,
         ]);
+        completed = true;
+        return true;
       } else {
         alert(data.message || "Impossible d'obtenir une réponse de l'assistant.");
+        return false;
       }
     } catch (err) {
       console.error("Erreur d'appel API Chat:", err);
       alert("Erreur de connexion lors de la discussion.");
+      return false;
     } finally {
+      if (!completed) {
+        chatHistoryRef.current = chatHistoryRef.current.filter(h => h.id !== userMsg.id);
+        setChatHistory(prev => prev.filter(h => h.id !== userMsg.id));
+      }
+      chatInFlight.current = false;
       setIsSendingChat(false);
     }
   };
@@ -1630,6 +1646,7 @@ export default function App() {
             onSendMessage={handleSendChatMessage}
             isSendingChat={isSendingChat}
             assistantName={assistantName}
+            isAdminAccount={isAdminAccount}
             isPremiumActive={currentPlan === "free_trial" || currentPlan === "premium" || currentPlan === "payg_active"}
             onUpgradeClick={() => setActiveTab("prices")}
             isLiveActive={isLiveActive}

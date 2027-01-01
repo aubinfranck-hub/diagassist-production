@@ -95,7 +95,7 @@ export default function ClientWizard({
   const svcOk = (s?: AssistanceStatus["services"][number]) =>
     serviceSelectable(s, atelier, online);
   const tileAvailable = (t: Tile) => {
-    if (atelier && t.id === "remorquage") return false;
+    if (t.id === "remorquage") return false;
     if (!t.service) return services.some((s) => svcOk(s));
     return svcOk(services.find((x) => x.code === t.service));
   };

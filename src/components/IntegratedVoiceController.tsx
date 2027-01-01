@@ -11,7 +11,7 @@ import { globalAdManager } from "../services/adManager";
 interface IntegratedVoiceControllerProps {
   diagnosis: Diagnosis;
   chatHistory: ChatMessage[];
-  onSendMessage: (text: string, file?: string, mimeType?: string, fileName?: string) => Promise<void>;
+  onSendMessage: (text: string, file?: string, mimeType?: string, fileName?: string) => Promise<boolean>;
   isSendingChat: boolean;
   assistantName: string;
   isPremiumActive: boolean;
@@ -240,15 +240,17 @@ export default function IntegratedVoiceController({
 
     const finalMsg = textToSend || (attachedLiveFile ? `Fichier joint pour analyse live : ${attachedLiveFile.fileName}` : "");
 
-    await onSendMessage(
+    const sent = await onSendMessage(
       finalMsg,
       attachedLiveFile?.base64,
       attachedLiveFile?.mimeType,
       attachedLiveFile?.fileName
     );
 
-    setLiveInputText("");
-    setAttachedLiveFile(null);
+    if (sent) {
+      setLiveInputText(current => current === textToSend ? "" : current);
+      setAttachedLiveFile(current => current === attachedLiveFile ? null : current);
+    }
   };
 
   // Refs for Web Audio Live
