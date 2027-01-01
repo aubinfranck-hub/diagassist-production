@@ -1630,6 +1630,7 @@ export default function App() {
             onSendMessage={handleSendChatMessage}
             isSendingChat={isSendingChat}
             assistantName={assistantName}
+            isAdminAccount={isAdminAccount}
             isPremiumActive={currentPlan === "free_trial" || currentPlan === "premium" || currentPlan === "payg_active"}
             onUpgradeClick={() => setActiveTab("prices")}
             isLiveActive={isLiveActive}

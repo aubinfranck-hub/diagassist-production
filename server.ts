@@ -9,6 +9,7 @@ import nodemailer from "nodemailer";
 import { Pool } from "pg";
 import crypto from "crypto";
 import { WebSocketServer } from "ws";
+import { allowedVoiceMode, connectGeminiUntilClosed, qwenLiveConfig, QwenRealtimeSession, VoiceProviderSequence, type LiveVoiceProvider } from "./src/modules/live/qwenRealtime";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
 import { XMLParser } from "fast-xml-parser";
@@ -5883,6 +5884,12 @@ Directives pour ce tour :
     },
   });
 
+  // Capacité du pilote uniquement, aucun secret ni adresse du fournisseur dans la réponse.
+  app.get("/api/live/providers", requireAuth, (req: any, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ qwenPilot: userAccounts.get(req.session.phone)?.isAdmin === true && Boolean(qwenLiveConfig()) });
+  });
+
   // HP-Web : recherche métier côté serveur, jamais depuis le navigateur.
   registerHpWebRoutes(app, requireAuth, (req: any) => userAccounts.get(req.session?.phone)?.isAdmin === true);
 
@@ -5937,13 +5944,15 @@ Directives pour ce tour :
 
   // Ouvre la session Gemini Live ; si la clé échoue (quota, clé invalide) et qu'une autre clé existe,
   // on tourne sur la clé suivante avant de renoncer.
-  async function connectLiveWithRotation(params: any): Promise<any> {
+  async function connectLiveWithRotation(buildParams: () => any, cancelled: () => boolean): Promise<any> {
     const attempts = Math.max(1, getGeminiKeys().length);
     let lastErr: any;
     for (let i = 0; i < attempts; i++) {
+      if (cancelled()) throw new Error("Session Live fermée.");
       const keyForTry = currentGeminiKey();
       try {
-        const session = await getAIClient().live.connect(params);
+        const session = await connectGeminiUntilClosed(params => getAIClient().live.connect(params), buildParams(), cancelled);
+        if (cancelled()) { try { session.close(); } catch {} throw new Error("Session Live fermée."); }
         recordGeminiResult(keyForTry, { ok: true });
         return session;
       } catch (err: any) {
@@ -6011,6 +6020,7 @@ Directives pour ce tour :
     const connPlan: string = (clientWs as any)._plan || "";
     const connStartedAt = Date.now();
     let startInProgress = false;
+    let started = false;
     let resumeHandle: string | undefined;
     let liveGen = 0;
     let reconnects = 0;
@@ -6041,12 +6051,17 @@ Directives pour ce tour :
     clientWs.on("error", (err) => console.warn("[WebSocket] Erreur client:", err.message));
     const heartbeat = setInterval(() => {
       if (!sessionIsValid(sessions.get(tokenKey((clientWs as any)._token))) || (PLAN_LIMITS[getEffectivePlan(connPhone)] ?? 0) <= 0) { clientWs.close(4001, "Session expirée"); return; }
+      if (qwenSession && !mayUseHpWeb()) { clientWs.close(4001, "Pilote non autorisé"); return; }
       if (!isAlive) { try { clientWs.terminate(); } catch {} return; }
       isAlive = false;
       try { clientWs.ping(); } catch {}
     }, 25000);
 
     let geminiSession: any = null;
+    let qwenSession: QwenRealtimeSession | null = null;
+    let pendingQwen: QwenRealtimeSession | null = null;
+    let activeProvider: LiveVoiceProvider | null = null;
+    let latestContext = "";
     let deepSeekFallbackActive = false;
     let deepSeekFallbackSystemInstruction = "";
     // Mémoire courte du mode de secours (texte uniquement, 10 derniers messages) : sans elle
@@ -6080,12 +6095,21 @@ RAPPEL FINAL (MODE VOCAL, NON NÉGOCIABLE) : deux phrases maximum. Jamais de "Bo
         const message = JSON.parse(data.toString());
 
         if (message.type === "start") {
-          if (startInProgress || geminiSession || deepSeekFallbackActive) return; // un seul start par connexion
+          if (started || isClosed) return; // un seul start par connexion
+          started = true;
           startInProgress = true;
-          console.log("[WebSocket] Starting Gemini Live Session with context...");
+          const qwen = qwenLiveConfig();
+          const mode = allowedVoiceMode(message.voiceMode, mayUseHpWeb(), Boolean(qwen), message.qwenConsent);
+          if (!mode) {
+            clientWs.send(JSON.stringify({ type: "error", message: "Pilote Qwen non autorisé ou non configuré." }));
+            clientWs.close(4001, "Pilote non autorisé");
+            return;
+          }
+          const providers = new VoiceProviderSequence(mode);
           const diagnosticContext = String(message.diagnosticContext || "").slice(0, 4000);
+          latestContext = diagnosticContext;
           const incomingResume = typeof message.resumeHandle === "string" && message.resumeHandle.length <= 512 ? message.resumeHandle : undefined;
-          if (incomingResume) resumeHandle = incomingResume;
+          if (incomingResume && mode === "gemini") resumeHandle = incomingResume;
           const livePhone = (clientWs as any)._authPhone || "";
           liveAgentState = await resumeLiveAgentState(livePhone, liveAgentSessionId, diagnosticContext);
           await saveLiveAgentState(livePhone, liveAgentState);
@@ -6204,7 +6228,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
               },
               callbacks: {
                 onmessage: (msg: any) => {
-                  if (isClosed || gen !== liveGen) return;
+                  if (isClosed || gen !== liveGen || activeProvider !== "gemini") return;
 
                   // Reprise de session : mémorise le dernier handle et prépare une reconnexion sur goAway.
                   const upd = msg.sessionResumptionUpdate;
@@ -6213,7 +6237,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                     try { clientWs.send(JSON.stringify({ type: "resumeHandle", handle: upd.newHandle })); } catch {}
                   }
                   if (msg.goAway) {
-                    reconnectGemini("goAway");
+                    void onGeminiFailure("goAway");
                   }
 
                   // Handle Model Output Turn (audio & transcription)
@@ -6270,6 +6294,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                     (async () => {
                       const functionResponses = await Promise.all(
                         functionCalls.map(async (fc: any) => {
+                          if (isClosed || gen !== liveGen || activeProvider !== "gemini") return { id: fc.id, name: fc.name, response: { result: "Session remplacée." } };
                           clientWs.send(JSON.stringify({ type: "toolCall", name: fc.name }));
                           let result: string;
                           try {
@@ -6414,77 +6439,57 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                           return { id: fc.id, name: fc.name, response: { result } };
                         })
                       );
-                      if (!isClosed && geminiSession) {
+                      if (!isClosed && gen === liveGen && activeProvider === "gemini" && geminiSession) {
                         geminiSession.sendToolResponse({ functionResponses });
                       }
                     })();
                   }
                 },
                 onclose: () => {
-                  if (gen !== liveGen) return; // ancienne session déjà remplacée
-                  console.log("[WebSocket] Gemini Live session closed.");
-                  if (isClosed) return;
-                  if (resumeHandle && reconnects < 3) {
-                    reconnectGemini("close");
-                    return;
-                  }
-                  geminiSession = null;
-                  try {
-                    clientWs.send(JSON.stringify({ type: "closed" }));
-                    clientWs.close();
-                  } catch {}
+                  if (gen !== liveGen || isClosed || startInProgress || activeProvider !== "gemini") return;
+                  void onGeminiFailure("close");
                 },
                 onerror: (err: any) => {
-                  if (gen !== liveGen) return;
-                  console.error("[WebSocket] Gemini Live error:", err);
+                  if (gen !== liveGen || isClosed) return;
+                  if (startInProgress || activeProvider !== "gemini") return;
                   if (isGeminiQuotaError(err)) rotateGeminiKey();
-                  if (isClosed) return;
-                  if (resumeHandle && reconnects < 3) {
-                    reconnectGemini("error");
-                    return;
-                  }
-                  // Session inutilisable : on ne garde pas une référence morte.
-                  const dead = geminiSession;
-                  geminiSession = null;
-                  try { dead?.close(); } catch {}
-                  try {
-                    clientWs.send(JSON.stringify({ type: "error", message: "Erreur de connexion vocale avec l'IA." }));
-                    clientWs.close();
-                  } catch {}
+                  void onGeminiFailure("error");
                 }
               }
               };
             };
 
-            // Reconnexion transparente côté serveur (goAway / coupure) avec le handle de reprise.
-            const reconnectGemini = async (reason: string) => {
-              if (isClosed || !resumeHandle) return;
-              reconnects += 1;
-              console.warn(`[WebSocket] Reconnexion Gemini Live (${reason}) ${reconnects}/3 avec reprise de session.`);
-              const previous = geminiSession;
-              try {
-                geminiSession = await connectLiveWithRotation(buildLiveConnect(resumeHandle));
-                try { previous?.close(); } catch {}
-              } catch (err) {
-                console.error("[WebSocket] Reconnexion Gemini Live échouée:", err);
-                geminiSession = null;
-                try {
-                  clientWs.send(JSON.stringify({ type: "error", message: "Connexion vocale perdue." }));
-                  clientWs.close();
-                } catch {}
-              }
+            const closeCurrentVoice = () => {
+              ++liveGen; // invalide les callbacks et résultats d'outils du fournisseur précédent
+              const oldGemini = geminiSession;
+              const oldQwen = qwenSession;
+              geminiSession = null;
+              qwenSession = null;
+              activeProvider = null;
+              try { oldGemini?.close(); } catch {}
+              oldQwen?.close();
+              pendingQwen?.close();
+              pendingQwen = null;
             };
 
-            geminiSession = await connectLiveWithRotation(buildLiveConnect(incomingResume));
+            const announceConnected = (provider: LiveVoiceProvider, switched: boolean) => {
+              activeProvider = provider;
+              startInProgress = false;
+              clientWs.send(JSON.stringify({ type: "connected", provider, switched }));
+            };
 
-            console.log("[WebSocket] Gemini Live session connected successfully.");
-            clientWs.send(JSON.stringify({ type: "connected" }));
-
+            const connectGemini = async (resumeFrom?: string, switched = false) => {
+              const session = await connectLiveWithRotation(() => buildLiveConnect(resumeFrom), () => isClosed);
+              if (isClosed) { try { session.close(); } catch {} return; }
+              geminiSession = session;
+              const connectedGeneration = liveGen;
+              announceConnected("gemini", switched);
+              if (switched && latestContext !== diagnosticContext) sendLiveText(geminiSession, "Rapport véhicule actualisé : " + latestContext);
             // Injecte seulement une identification sourcée, jamais le premier résultat ambigu.
             const contextVin = findVin(diagnosticContext);
-            if (contextVin && !incomingResume) {
+            if (contextVin && !resumeFrom) {
               void resolvePublicVin(contextVin).then(data => {
-                if (isClosed || !geminiSession) return;
+                if (isClosed || connectedGeneration !== liveGen || activeProvider !== "gemini" || !geminiSession) return;
                 const vehicle = data.results[0];
                 if (vehicle && liveAgentState) {
                   liveAgentState.vehicle = [vehicle.make, vehicle.model, vehicle.year, vehicle.engine].filter(Boolean).join(" ");
@@ -6497,12 +6502,78 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             }
 
             // Send an initial prompt to make the agent speak immediately! (pas après une reprise de session)
-            if (!incomingResume) sendLiveText(geminiSession, /RAPPORT DE DÉFAUT CHARGÉ/.test(diagnosticContext)
+            if (!resumeFrom) sendLiveText(geminiSession, /RAPPORT DE DÉFAUT CHARGÉ/.test(diagnosticContext)
                         ? "Un rapport de défaut vient d'être chargé (voir FICHE TECHNIQUE dans tes instructions). Dis : 'Je suis DiagAssist, à votre écoute.' puis résume-le à voix haute en deux phrases : véhicule, code(s) défaut et cause la plus probable. Termine par UNE question ou UNE première vérification à faire. Ne repars jamais de zéro et ne redemande pas ce que le rapport contient déjà."
                         : "DiagAssist, signale ta présence immédiatement pour confirmer la connexion en direct en disant : 'Je suis DiagAssist, à votre écoute.' puis demande le véhicule et le symptôme ou le code défaut.");
 
+
+            };
+            const connectQwen = async (switched: boolean) => {
+              if (!qwen || !mayUseHpWeb() || isClosed) throw new Error("Pilote non autorisé.");
+              const gen = ++liveGen;
+              const session = new QwenRealtimeSession(qwen, latestContext, event => {
+                if (isClosed || gen !== liveGen || activeProvider !== "qwen") return;
+                if (event.type !== "audio" || clientWs.bufferedAmount < 1_000_000) clientWs.send(JSON.stringify(event));
+              }, () => {
+                if (!isClosed && gen === liveGen && activeProvider === "qwen" && !startInProgress) void recoverVoice();
+              });
+              pendingQwen = session;
+              try { await session.ready; }
+              finally { if (pendingQwen === session) pendingQwen = null; }
+              if (isClosed || !mayUseHpWeb() || gen !== liveGen || !session.isReady()) { session.close(); throw new Error("Session fermée."); }
+              qwenSession = session;
+              resumeHandle = undefined;
+              announceConnected("qwen", switched);
+            };
+
+            const activateNext = (switched: boolean) => providers.openNext(async (provider, changing) => {
+              startInProgress = true;
+              if (changing) clientWs.send(JSON.stringify({ type: "switching", provider }));
+              if (provider === "qwen") await connectQwen(changing);
+              else await connectGemini(mode === "gemini" && !changing ? incomingResume : undefined, changing);
+            }, closeCurrentVoice, () => isClosed, switched);
+
+            const stopUnavailable = () => {
+              closeCurrentVoice();
+              if (!isClosed) {
+                clientWs.send(JSON.stringify({ type: "error", message: "Moteurs vocaux indisponibles. Redémarrez l’appel." }));
+                clientWs.close(4010, "Fournisseurs indisponibles");
+              }
+            };
+
+            const recoverVoice = async () => {
+              // Invalide et ferme le premier fournisseur avant d'en ouvrir un autre.
+              if (isClosed || startInProgress) return;
+              startInProgress = true;
+              closeCurrentVoice();
+              resumeHandle = undefined;
+              clientWs.send(JSON.stringify({ type: "interrupted" }));
+              try { await activateNext(true); } catch { stopUnavailable(); }
+            };
+
+            const onGeminiFailure = async (reason: string) => {
+              if (isClosed || startInProgress || activeProvider !== "gemini") return;
+              if (mode !== "gemini") { await recoverVoice(); return; }
+              // Mode historique : reprendre le handle Gemini sans recouvrement des sessions.
+              if (!resumeHandle || reconnects >= 3) { stopUnavailable(); return; }
+              startInProgress = true;
+              reconnects += 1;
+              const handle = resumeHandle;
+              closeCurrentVoice();
+              clientWs.send(JSON.stringify({ type: "switching", provider: "gemini" }));
+              console.warn(`[WebSocket] Reconnexion Gemini Live (${reason}) ${reconnects}/3.`);
+              try { await connectGemini(handle, true); } catch { stopUnavailable(); }
+            };
+
+            await activateNext(false);
           } catch (err: any) {
-            console.error("[WebSocket] Failed to connect to Gemini Live:", err);
+            if (isClosed) return;
+            if (mode !== "gemini") {
+              clientWs.send(JSON.stringify({ type: "error", message: "Gemini et Qwen Live indisponibles." }));
+              clientWs.close(4010, "Fournisseurs indisponibles");
+              return;
+            }
+            console.error("[WebSocket] Failed to connect to Gemini Live.");
             const deepSeekKeyConfigured = Boolean((process.env.DEEPSEEK_API_KEY || "").trim());
             if (deepSeekKeyConfigured) {
               try {
@@ -6510,16 +6581,18 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                 console.warn("[Fallback Live] Gemini Live indisponible/quota: activation du mode texte DeepSeek.");
                 const fallbackPrompt = "La session vocale Gemini Live est indisponible. Accueille immédiatement le mécanicien en 1 à 2 phrases et demande-lui son symptôme, son code défaut ou sa question. Reste dans le cadre du diagnostic automobile.";
                 const fallback = await deepSeekReply(fallbackPrompt, fallbackPrompt);
+                if (isClosed) return;
+                startInProgress = false;
                 clientWs.send(JSON.stringify({ type: "connected", fallback: "deepseek" }));
                 clientWs.send(JSON.stringify({ type: "text", text: fallback.text, fallback: "deepseek" }));
               } catch (dsErr: any) {
                 console.error("[DeepSeek Live Fallback] Échec:", dsErr.message || dsErr);
                 clientWs.send(JSON.stringify({ type: "error", message: "Gemini Live et le mode secours DeepSeek sont indisponibles." }));
-                clientWs.close();
+                clientWs.close(4010, "Fournisseurs indisponibles");
               }
             } else {
-              clientWs.send(JSON.stringify({ type: "error", message: "Gemini Live est indisponible et DEEPSEEK_API_KEY n'est pas configuré." }));
-              clientWs.close();
+              clientWs.send(JSON.stringify({ type: "error", message: "Gemini Live et le mode secours texte sont indisponibles." }));
+              clientWs.close(4010, "Fournisseurs indisponibles");
             }
           }
         } else if (message.type === "hpwebExtension") {
@@ -6528,22 +6601,37 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
           const cb = (clientWs as any)._hpPending?.get(String(message.id));
           if (cb) { (clientWs as any)._hpPending.delete(String(message.id)); cb(message); }
         } else if (message.type === "audio") {
-          if (geminiSession && typeof message.audio === "string" && message.audio.length <= 200000) {
+          if (startInProgress || isClosed) return;
+          if (qwenSession) {
+            if (!mayUseHpWeb()) { clientWs.close(4001, "Session expirée"); return; }
+            qwenSession.sendAudio(message.audio);
+          } else if (geminiSession && typeof message.audio === "string" && message.audio.length <= 200000) {
             geminiSession.sendRealtimeInput({
               audio: { data: message.audio, mimeType: "audio/pcm;rate=16000" }
             });
           }
         } else if (message.type === "image" || message.type === "video" || message.type === "media") {
-          if (geminiSession) {
+          const captureId = typeof message.captureId === "string" ? message.captureId.slice(0, 50) : undefined;
+          if (startInProgress || isClosed) {
+            if (!isClosed) clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "error", message: "Attendez le moteur vocal." }));
+            return;
+          }
+          if (qwenSession) {
+            if (!mayUseHpWeb()) { clientWs.close(4001, "Session expirée"); return; }
+            const sent = qwenSession.sendImage(message.data || message.image, message.mimeType);
+            clientWs.send(JSON.stringify(sent
+              ? { type: "mediaAck", captureId, status: "ok", message: "JPEG accepté par le pont Qwen. Posez votre question à l’oral pour l’analyser." }
+              : { type: "mediaAck", captureId, status: "error", message: "Qwen Live : parlez d’abord, puis envoyez une JPEG de moins de 550 Ko (une image par seconde)." }));
+          } else if (geminiSession) {
             console.log("[WebSocket] Sending realtime media/image input to Gemini Live session via sendRealtimeInput...");
             try {
               geminiSession.sendRealtimeInput({
                 video: { data: message.data || message.image, mimeType: message.mimeType || "image/jpeg" }
               });
-              clientWs.send(JSON.stringify({ type: "mediaAck", status: "ok", message: "Photo transmise à Gemini Live." }));
+              clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "ok", message: "Photo transmise au pont Gemini Live." }));
             } catch (err: any) {
               console.error("[WebSocket] Failed to send realtime image to Gemini Live:", err);
-              clientWs.send(JSON.stringify({ type: "error", message: "Impossible d'envoyer la photo à Gemini Live: " + err.message }));
+              clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "error", message: "Impossible d’envoyer la photo à Gemini Live." }));
             }
           } else if (deepSeekFallbackActive) {
             // DeepSeek (deepseek-flash) accepte les images : on lui transmet la photo du mécanicien.
@@ -6551,7 +6639,7 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             const b64 = String(message.data || message.image || "");
             const okMime = ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mime);
             if (!okMime || !b64 || b64.length > 6_000_000) {
-              clientWs.send(JSON.stringify({ type: "error", message: "Photo non prise en charge par le mode secours (JPEG, PNG, GIF ou WebP, taille limitée)." }));
+              clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "error", message: "Photo non prise en charge par le mode secours (JPEG, PNG, GIF ou WebP, taille limitée)." }));
             } else {
               try {
                 const caption = String(message.text || message.caption || "").slice(0, 1000);
@@ -6563,20 +6651,23 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
                   ],
                   `[photo envoyée] ${prompt}`
                 );
-                clientWs.send(JSON.stringify({ type: "mediaAck", status: "ok", message: "Photo analysée par le mode secours." }));
+                clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "ok", message: "Photo analysée par le mode secours." }));
                 clientWs.send(JSON.stringify({ type: "text", text: fallback.text, fallback: "deepseek" }));
               } catch (dsErr: any) {
                 console.error("[DeepSeek Live Fallback] Erreur sur photo:", dsErr.message || dsErr);
-                clientWs.send(JSON.stringify({ type: "error", message: "Le mode secours n'a pas pu analyser la photo." }));
+                clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "error", message: "Le mode secours n’a pas pu analyser la photo." }));
               }
             }
           } else {
-            clientWs.send(JSON.stringify({ type: "error", message: "Session Gemini Live non active sur le serveur." }));
+            clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "error", message: "Aucun moteur Live actif sur le serveur." }));
           }
         } else if (message.type === "context") {
           // Rapport de défaut chargé ou changé pendant l'appel.
           const ctx = String(message.diagnosticContext || "").slice(0, 4000);
-          if (ctx && geminiSession) {
+          if (ctx) latestContext = ctx;
+          if (ctx && qwenSession) {
+            clientWs.send(JSON.stringify({ type: "error", message: "Nouveau rapport : redémarrez la session Qwen pour mettre à jour son contexte." }));
+          } else if (ctx && geminiSession) {
             sendLiveText(geminiSession, "NOUVEAU RAPPORT DE DÉFAUT CHARGÉ PAR LE MÉCANICIEN PENDANT L'APPEL. Il remplace la fiche précédente :\n" + ctx + "\nConfirme en une phrase le véhicule et le code ou la panne principale, puis propose la première vérification.");
           } else if (ctx && deepSeekFallbackActive) {
             deepSeekFallbackSystemInstruction += "\n\nNOUVEAU RAPPORT DE DÉFAUT CHARGÉ PENDANT L'APPEL :\n" + ctx;
@@ -6588,7 +6679,10 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
             sendLiveText(geminiSession, adPrompt);
           }
         } else if (message.type === "text") {
-          if (geminiSession) {
+          if (startInProgress || isClosed) return;
+          if (qwenSession) {
+            clientWs.send(JSON.stringify({ type: "error", message: "Pilote Qwen Live : posez la question à l’oral. Le chat texte reste séparé." }));
+          } else if (geminiSession) {
             sendLiveText(geminiSession, String(message.text || "").slice(0, 4000));
           } else if (deepSeekFallbackActive) {
             try {
@@ -6609,6 +6703,12 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
     clientWs.on("close", () => {
       console.log("[WebSocket] Client disconnected from real-time voice bridge.");
       isClosed = true;
+      ++liveGen;
+      activeProvider = null;
+      qwenSession?.close();
+      pendingQwen?.close();
+      qwenSession = null;
+      pendingQwen = null;
       clearTimeout(limitTimer);
       clearInterval(heartbeat);
       mySet.delete(clientWs);

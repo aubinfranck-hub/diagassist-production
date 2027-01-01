@@ -97,6 +97,7 @@ interface DiagAssistLiveScreenProps {
   isSendingChat: boolean;
   assistantName: string;
   isPremiumActive: boolean;
+  isAdminAccount: boolean;
   onUpgradeClick: () => void;
   isLiveActive: boolean;
   setIsLiveActive: (active: boolean) => void;
@@ -138,6 +139,7 @@ export default function DiagAssistLiveScreen({
   isSendingChat,
   assistantName,
   isPremiumActive,
+  isAdminAccount,
   onUpgradeClick,
   isLiveActive,
   setIsLiveActive,
@@ -145,8 +147,28 @@ export default function DiagAssistLiveScreen({
   setActiveTab,
 }: DiagAssistLiveScreenProps) {
   const [callState, setCallState] = useState<"idle" | "connecting" | "live">(
-    isLiveActive ? "live" : "idle"
+    "idle"
   );
+  const [qwenPilot, setQwenPilot] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<"gemini" | "auto" | "qwen">("gemini");
+  const [qwenConsent, setQwenConsent] = useState(false);
+  const [liveProvider, setLiveProvider] = useState<"gemini" | "qwen" | "deepseek" | null>(null);
+  const providerRef = useRef<"gemini" | "qwen" | "deepseek" | null>(null);
+  const readyRef = useRef(false);
+  const requestedRef = useRef(false);
+  const readyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const providerEpochRef = useRef(0);
+  useEffect(() => {
+    let cancelled = false;
+    if (!isAdminAccount) { setQwenPilot(false); setVoiceMode("gemini"); setQwenConsent(false); return; }
+    const token = localStorage.getItem("auth_session_token");
+    if (!token) return;
+    fetch("/api/live/providers", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" })
+      .then(r => r.ok ? r.json() : null)
+      .then(r => { if (!cancelled) setQwenPilot(r?.qwenPilot === true); })
+      .catch(() => { if (!cancelled) setQwenPilot(false); });
+    return () => { cancelled = true; };
+  }, [isAdminAccount]);
   const [elapsed, setElapsed] = useState(0);
   const [captures, setCaptures] = useState<CaptureItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -415,7 +437,7 @@ export default function DiagAssistLiveScreen({
   useEffect(() => {
     if (isLiveActive && callState === "idle") {
       startLiveCallSession();
-    } else if (!isLiveActive && callState === "live") {
+    } else if (!isLiveActive && callState !== "idle") {
       stopLiveCallSession();
     }
   }, [isLiveActive]);
@@ -466,20 +488,10 @@ export default function DiagAssistLiveScreen({
   const armLiveInactivityTimer = () => {
     if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
     inactivityTimerRef.current = setTimeout(() => {
-      if (inactivityHandledRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      if (inactivityHandledRef.current || !readyRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       inactivityHandledRef.current = true;
-      const message =
-        "Je n'ai pas reçu d'informations de diagnostic depuis quelques instants. " +
-        "Pour gagner du temps, rappelez-moi lorsque vous êtes prêt et préparez la marque, le modèle, l'année, la motorisation, " +
-        "le kilométrage, les symptômes précis, les circonstances d'apparition, les codes défaut et, si possible, une photo de la valise ou du voyant. " +
-        "Je pourrai alors vous guider étape par étape. À bientôt.";
-      stopAllAudioPlayback();
-      try { window.speechSynthesis?.cancel(); } catch {}
-      speakText(message);
-      setToast("Session terminée : préparez les informations du véhicule avant de rappeler.");
-      setTimeout(() => {
-        if (isLiveActive) stopLiveCallSession();
-      }, 9000);
+      // Aucun appel TTS à un deuxième fournisseur pendant le Live.
+      endLiveCall("Session terminée : préparez les informations du véhicule avant de rappeler.");
     }, 180000); // 3 min : un mécano a souvent les mains prises, 20 s coupait l'appel trop vite
   };
 
@@ -727,7 +739,7 @@ export default function DiagAssistLiveScreen({
 
   // Auto-read new model responses from chatHistory when not in live WS mode
   useEffect(() => {
-    if (callState === "live") return; // During Live WS session, Gemini sends audio PCM directly
+    if (callState !== "idle") return; // Pendant le Live, une seule voix.
     if (chatHistory.length > 0) {
       const lastMsg = chatHistory[chatHistory.length - 1];
       if (lastMsg.role === "model" && lastMsg.id !== lastSpokenMsgIdRef.current) {
@@ -738,8 +750,19 @@ export default function DiagAssistLiveScreen({
     }
   }, [chatHistory, callState, speakerEnabled]);
 
-  // Start real-time Gemini Live WebSocket call
+  // Démarrer le pont vocal ; le navigateur n'envoie rien avant confirmation du fournisseur.
   const startLiveCallSession = async () => {
+    if (voiceMode !== "gemini" && (!qwenPilot || !qwenConsent)) {
+      setToast("Confirmez l’utilisation de Qwen/Alibaba Cloud avant de démarrer.");
+      setIsLiveActive(false);
+      return;
+    }
+    if (!requestedRef.current) reconnectAttemptsRef.current = 0;
+    requestedRef.current = true;
+    readyRef.current = false;
+    providerEpochRef.current++;
+    providerRef.current = null;
+    setLiveProvider(null);
     const generation = ++callGenerationRef.current;
     // Ne jamais laisser une ancienne session audio/WebSocket survivre à une reconnexion.
     if (reconnectTimerRef.current) {
@@ -754,7 +777,10 @@ export default function DiagAssistLiveScreen({
 
     try {
       // 1. Acquire mic stream
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      if (generation !== callGenerationRef.current || !requestedRef.current) {
+        stream.getTracks().forEach(track => track.stop()); return;
+      }
       micStreamRef.current = stream;
 
       // 2. Audio Contexts (16kHz for input mic, 24kHz for Gemini output)
@@ -770,6 +796,12 @@ export default function DiagAssistLiveScreen({
       // (texte affiché normalement). On force explicitement la reprise des deux contextes.
       if (inputCtx.state === "suspended") await inputCtx.resume();
       if (outputCtx.state === "suspended") await outputCtx.resume();
+      if (generation !== callGenerationRef.current || !requestedRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        try { await inputCtx.close(); } catch {}
+        try { await outputCtx.close(); } catch {}
+        return;
+      }
 
       // 3. Connect WebSocket
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -780,6 +812,7 @@ export default function DiagAssistLiveScreen({
         ? new WebSocket(wsUrl, [`auth.${authToken}`])
         : new WebSocket(`${wsUrl}?token=${encodeURIComponent(authToken)}`);
       wsRef.current = ws;
+      armReadyTimeout(generation);
       attachHpWebBridge(ws); // navigation HP-Web via l'extension du navigateur, si installée
 
       ws.onopen = () => {
@@ -787,28 +820,53 @@ export default function DiagAssistLiveScreen({
           try { ws.close(); } catch {}
           return;
         }
-        console.log("[LiveWS] Connected to Gemini Live server.");
-        reconnectAttemptsRef.current = 0; // connexion réussie, on réinitialise le compteur
+        console.log("[LiveWS] Pont WebSocket ouvert ; attente du fournisseur.");
 
         const contextText = buildReportContext(diagnosis);
 
         ws.send(JSON.stringify({
           type: "start",
           diagnosticContext: contextText,
-          resumeHandle: resumeHandleRef.current || undefined
+          resumeHandle: voiceMode === "gemini" ? resumeHandleRef.current || undefined : undefined,
+          voiceMode,
+          qwenConsent: voiceMode !== "gemini" && qwenConsent,
         }));
-
-        setCallState("live");
-        setIsLiveActive(true);
-        resetLiveInactivityTimer();
-        playNotificationSound();
-        setToast("Duplex vocal actif — Parlez à voix haute, DiagAssist vous écoute.");
+        armReadyTimeout(generation);
+        setToast("Connexion au moteur vocal…");
       };
 
       ws.onmessage = (event) => {
+        if (generation !== callGenerationRef.current || wsRef.current !== ws || !requestedRef.current) return;
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === "audio") {
+          if (msg.type === "switching") {
+            readyRef.current = false;
+            providerEpochRef.current++;
+            providerRef.current = null;
+            setLiveProvider(null);
+            resumeHandleRef.current = null;
+            stopAllAudioPlayback();
+            stopSpeech();
+            transcriptSpeakerRef.current = null;
+            if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
+            setCallState("connecting");
+            armReadyTimeout(generation);
+            setToast(`Basculement vocal vers ${msg.provider === "qwen" ? "Qwen" : "Gemini"}… Micro suspendu.`);
+          } else if (msg.type === "connected") {
+            if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
+            readyTimerRef.current = null;
+            const provider = msg.fallback === "deepseek" ? "deepseek" : msg.provider === "qwen" ? "qwen" : "gemini";
+            providerRef.current = provider;
+            setLiveProvider(provider);
+            readyRef.current = true;
+            if (provider !== "gemini") resumeHandleRef.current = null;
+            setCallState("live");
+            setIsLiveActive(true);
+            resetLiveInactivityTimer();
+            playNotificationSound();
+            const label = provider === "qwen" ? "Qwen Live" : provider === "gemini" ? "Gemini Live" : "DeepSeek (texte, sans micro)";
+            setToast(msg.switched ? `Moteur changé : ${label}. Répétez votre dernière question.` : `${label} connecté. ${provider === "deepseek" ? "Tapez votre question." : "Vous pouvez parler."}`);
+          } else if (msg.type === "audio" && readyRef.current && providerRef.current !== "deepseek") {
             globalAdManager.setGeminiSpeakingStatus(true);
             playAudioChunk(msg.audio);
           } else if (msg.type === "resumeHandle") {
@@ -855,6 +913,11 @@ export default function DiagAssistLiveScreen({
             // Le diagnostic vient d'être enregistré côté serveur ; le mécanicien envoie lui-même
             // le récapitulatif en un tap (pas d'envoi automatique côté serveur, par choix explicite).
             setLiveWhatsappUrl(msg.url);
+          } else if (msg.type === "mediaAck") {
+            setToast(msg.message || "Image reçue par le pont vocal.");
+            if (typeof msg.captureId === "string") {
+              setCaptures(c => msg.status === "ok" ? c.map(x => x.id === msg.captureId ? { ...x, status: "ok" } : x) : c.filter(x => x.id !== msg.captureId));
+            }
           } else if (msg.type === "error") {
             setToast(`Avertissement : ${msg.message}`);
           }
@@ -870,31 +933,21 @@ export default function DiagAssistLiveScreen({
       };
 
       ws.onclose = (ev) => {
-        console.log("[LiveWS] WebSocket closed.");
-        if (ev.code === 4008 || ev.code === 4009) reconnectAttemptsRef.current = 99;
-        // Reconnexion automatique uniquement si la coupure est INATTENDUE (l'utilisateur n'a pas
-        // raccroché lui-même — stopLiveCallSession met wsRef.current à null avant de fermer).
-        // Jusqu'à 2 tentatives, avec un court délai, pour survivre à une coupure 4G/3G passagère.
-        if (wsRef.current === ws && reconnectAttemptsRef.current < 2) {
+        if (generation !== callGenerationRef.current || wsRef.current !== ws) return;
+        const shouldRetry = voiceMode === "gemini" && requestedRef.current && reconnectAttemptsRef.current < 2 &&
+          ![4001, 4008, 4009, 4010].includes(ev.code);
+        readyRef.current = false;
+        releaseLiveResources();
+        if (shouldRetry) {
           reconnectAttemptsRef.current += 1;
-          setToast(`Connexion vocale interrompue — nouvelle tentative (${reconnectAttemptsRef.current}/2)...`);
+          setCallState("connecting");
+          setToast(`Connexion interrompue — nouvelle tentative (${reconnectAttemptsRef.current}/2)...`);
           reconnectTimerRef.current = setTimeout(() => {
             reconnectTimerRef.current = null;
-            if (wsRef.current === ws && generation === callGenerationRef.current && isLiveActive) {
-              // Nettoyage complet avant de recréer le WebSocket et les AudioContexts.
-              wsRef.current = null;
-              try { micStreamRef.current?.getTracks().forEach((track) => track.stop()); } catch {}
-              micStreamRef.current = null;
-              try { processorRef.current?.disconnect(); } catch {}
-              processorRef.current = null;
-              try { audioCtxInputRef.current?.close(); } catch {}
-              audioCtxInputRef.current = null;
-              try { audioCtxOutputRef.current?.close(); } catch {}
-              audioCtxOutputRef.current = null;
-              stopAllAudioPlayback();
-              startLiveCallSession();
-            }
+            if (generation === callGenerationRef.current && requestedRef.current) void startLiveCallSession();
           }, 900);
+        } else {
+          endLiveCall(ev.code === 4010 ? "Moteurs vocaux indisponibles. Redémarrez l’appel." : "Connexion terminée. Appuyez pour rappeler.");
         }
       };
 
@@ -907,7 +960,7 @@ export default function DiagAssistLiveScreen({
       processor.connect(inputCtx.destination);
 
       processor.onaudioprocess = (e) => {
-        if (ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
+        if (generation === callGenerationRef.current && readyRef.current && providerRef.current !== "deepseek" && ws.readyState === WebSocket.OPEN && !isMutedRef.current) {
           // AMÉLIORATION : en connexion faible (4G dégradée/3G), l'envoi du micro peut prendre du
           // retard sur le WebSocket. Sans garde-fou, les paquets s'accumulent en file d'attente et
           // arrivent de plus en plus en retard — Gemini "n'entend plus bien" ce qui vient de se
@@ -923,83 +976,89 @@ export default function DiagAssistLiveScreen({
       };
 
     } catch (err: any) {
-      console.warn("Could not start WebSocket Live Audio stream:", err);
-      // Fallback to active live state with SpeechSynthesis
-      setCallState("live");
-      setIsLiveActive(true);
-      setToast("Avis : Duplex micro local actif (Synthèse vocale Gemini active).");
-      // Initial greeting aloud
-      speakText("Je suis DiagAssist, à votre écoute.");
+      if (generation !== callGenerationRef.current) return;
+      console.warn("Démarrage vocal impossible.");
+      endLiveCall("Micro ou moteur vocal indisponible. Vérifiez les autorisations et réessayez.");
     }
   };
 
-  // Stop real-time call
-  const stopLiveCallSession = () => {
-    resumeHandleRef.current = null; // un nouvel appel repart d'une session neuve
-    setLivePartCards([]);
-    playMicStopSound();
+  const armReadyTimeout = (generation: number) => {
+    if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
+    readyTimerRef.current = setTimeout(() => {
+      if (generation === callGenerationRef.current && !readyRef.current) endLiveCall("Le moteur vocal n’a pas confirmé la connexion. Réessayez.");
+    }, 35000);
+  };
 
-    callGenerationRef.current++;
-    if (inactivityTimerRef.current) {
-      clearTimeout(inactivityTimerRef.current);
-      inactivityTimerRef.current = null;
-    }
+  const releaseLiveResources = () => {
+    readyRef.current = false;
+    providerEpochRef.current++;
+    providerRef.current = null;
+    setLiveProvider(null);
+    if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
+    readyTimerRef.current = null;
+    if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
+    inactivityTimerRef.current = null;
     inactivityHandledRef.current = false;
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-    if (wsRef.current) {
-      try { wsRef.current.close(); } catch (e) {}
-      wsRef.current = null;
-    }
-
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((track) => track.stop());
-      micStreamRef.current = null;
-    }
-
-    if (processorRef.current) {
-      try { processorRef.current.disconnect(); } catch (e) {}
-      processorRef.current = null;
-    }
-
-    if (audioCtxInputRef.current) {
-      try { audioCtxInputRef.current.close(); } catch (e) {}
-      audioCtxInputRef.current = null;
-    }
-
+    const ws = wsRef.current;
+    wsRef.current = null;
+    try { ws?.close(); } catch {}
+    try { micStreamRef.current?.getTracks().forEach(track => track.stop()); } catch {}
+    micStreamRef.current = null;
+    try { processorRef.current?.disconnect(); } catch {}
+    processorRef.current = null;
+    try { audioCtxInputRef.current?.close(); } catch {}
+    audioCtxInputRef.current = null;
     stopAllAudioPlayback();
-
-    if (audioCtxOutputRef.current) {
-      try { audioCtxOutputRef.current.close(); } catch (e) {}
-      audioCtxOutputRef.current = null;
-    }
-
+    try { audioCtxOutputRef.current?.close(); } catch {}
+    audioCtxOutputRef.current = null;
     stopSpeech();
-
+    globalAdManager.setGeminiSpeakingStatus(false);
+    setCaptures(c => c.filter(x => x.status === "ok"));
+  };
+  const endLiveCall = (message: string) => {
+    requestedRef.current = false;
+    callGenerationRef.current++;
+    resumeHandleRef.current = null;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
+    releaseLiveResources();
+    setLivePartCards([]);
     setCallState("idle");
     setIsLiveActive(false);
     setCurrentlySpeakingId(null);
-    setToast("Appel vocal terminé.");
+    setToast(message);
+  };
+  const stopLiveCallSession = () => {
+    playMicStopSound();
+    endLiveCall("Appel vocal terminé.");
   };
 
-  // Helper to determine if the Gemini Live WebSocket session is genuinely active
+  useEffect(() => () => {
+    requestedRef.current = false;
+    callGenerationRef.current++;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    releaseLiveResources();
+  }, []);
+
+  // Ne pas confondre WebSocket ouvert et moteur vocal effectivement prêt.
   const isLiveSessionActive = (): boolean => {
-    return callState === "live" && wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN;
+    return readyRef.current && wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN;
   };
 
   // Dedicated function for sending an image during an active Gemini Live call via sendRealtimeInput
-  const sendImageDuringLive = async (base64Data: string, mimeType: string, fileName: string) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+  const sendImageDuringLive = async (base64Data: string, mimeType: string, fileName: string, captureId: string) => {
+    if (!isLiveSessionActive() || !wsRef.current) {
       throw new Error("Session Gemini Live inexistante ou déconnectée");
     }
 
-    console.log("[LiveWS] Sending realtime image input to Gemini Live session via sendRealtimeInput...");
+    if (providerRef.current === "qwen" && (mimeType !== "image/jpeg" || base64Data.length > 750_000)) {
+      throw new Error("Qwen pilote : JPEG de moins de 550 Ko uniquement.");
+    }
     wsRef.current.send(JSON.stringify({
       type: "image",
       data: base64Data,
-      mimeType: mimeType.startsWith("image/") ? mimeType : "image/jpeg"
+      mimeType,
+      captureId,
     }));
   };
 
@@ -1028,6 +1087,7 @@ export default function DiagAssistLiveScreen({
 
   // Main image handler handling both Live active and Live inactive scenarios cleanly
   const handleImageInput = async (file: File) => {
+    if (requestedRef.current && !readyRef.current) { setToast("Attendez la confirmation du moteur vocal avant d’envoyer."); return; }
     if (file.size > 25 * 1024 * 1024) {
       setToast("⚠️ Fichier trop volumineux (25 Mo max).");
       return;
@@ -1039,8 +1099,11 @@ export default function DiagAssistLiveScreen({
     // Display immediate feedback
     setToast(`📷 Envoi de ${file.name}...`);
 
+    const uploadEpoch = providerEpochRef.current;
+    const wasLive = requestedRef.current;
     const reader = new FileReader();
     reader.onload = async () => {
+      if (wasLive && uploadEpoch !== providerEpochRef.current) { setToast("Moteur changé. Sélectionnez de nouveau la photo après connexion."); return; }
       const dataUrl = reader.result as string;
       const base64Data = dataUrl.split(",")[1];
 
@@ -1060,16 +1123,16 @@ export default function DiagAssistLiveScreen({
         // --- 1. SESSION LIVE ACTIVE ---
         // Send image via sendRealtimeInput without interrupting the Live session or changing state
         try {
-          await sendImageDuringLive(base64Data, mimeType, file.name);
-          setToast(`✓ Photo envoyée à Gemini (${file.name}) — Analyse Live en cours...`);
-          setCaptures((c) =>
-            c.map((x) => (x.id === newItem.id ? { ...x, status: "ok" } : x))
-          );
+          await sendImageDuringLive(base64Data, mimeType, file.name, newItem.id);
+          setToast("Image envoyée au pont ; confirmation attendue…");
         } catch (err) {
           console.error("Erreur lors de l'envoi de l'image à Gemini Live:", err);
-          setToast("⚠️ Impossible d'envoyer la photo. Vérifiez que la session de diagnostic est toujours active.");
+          setToast(providerRef.current === "qwen" ? "Qwen : JPEG de moins de 550 Ko uniquement." : "Impossible d’envoyer la photo. Vérifiez la session.");
           setCaptures((c) => c.filter((x) => x.id !== newItem.id));
         }
+      } else if (requestedRef.current) {
+        setCaptures(c => c.filter(x => x.id !== newItem.id));
+        setToast("Moteur en connexion : renvoyez l’image après confirmation.");
       } else {
         // --- 2. SESSION LIVE INACTIVE ---
         // Add image to initial context / chat history for upcoming call
@@ -1104,6 +1167,8 @@ export default function DiagAssistLiveScreen({
   const handleTextSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!liveInputText.trim() || isSendingChat) return;
+    if (requestedRef.current && !readyRef.current) { setToast("Attendez la connexion vocale."); return; }
+    if (providerRef.current === "qwen") { setToast("Qwen Live pilote : posez votre question à l’oral."); return; }
     const text = liveInputText.trim();
     setLiveInputText("");
 
@@ -1522,9 +1587,29 @@ export default function DiagAssistLiveScreen({
               animation: callState === "live" ? "dotBlink 1.4s infinite" : "none",
             }}
           />
-          DUPLEX TEMPS RÉEL {callState === "live" ? "· ACTIF" : ""}
+          {liveProvider === "deepseek" ? "MODE TEXTE SECOURS" : "DUPLEX TEMPS RÉEL"}
+          {callState === "live" ? ` · ${liveProvider === "qwen" ? "QWEN" : liveProvider === "gemini" ? "GEMINI" : "DEEPSEEK"} ACTIF` : ""}
+          {callState === "connecting" ? " · CONNEXION…" : ""}
         </div>
 
+        {qwenPilot && (
+          <div style={{ width: "100%", maxWidth: 340, color: T.text, fontSize: 12 }}>
+            <label htmlFor="live-provider">Moteur vocal (pilote administrateur)</label>
+            <select id="live-provider" value={voiceMode} disabled={callState !== "idle"}
+              onChange={e => { setVoiceMode(e.target.value as "gemini" | "auto" | "qwen"); setQwenConsent(false); }}
+              style={{ width: "100%", marginTop: 4, padding: 8, background: T.panel, color: T.text, border: `1px solid ${T.border}`, borderRadius: 8 }}>
+              <option value="gemini">Gemini Live (habituel)</option>
+              <option value="auto">Auto : Gemini → Qwen</option>
+              <option value="qwen">Qwen prioritaire → Gemini</option>
+            </select>
+            {voiceMode !== "gemini" && (
+              <label style={{ display: "block", marginTop: 8, lineHeight: 1.4 }}>
+                <input type="checkbox" checked={qwenConsent} disabled={callState !== "idle"} onChange={e => setQwenConsent(e.target.checked)} />{" "}
+                J’autorise l’envoi de ma voix, du contexte véhicule chargé et des JPEG joints à Alibaba Cloud (Singapour) ou Gemini selon le moteur actif. En cas de bascule, je répète la dernière question. Pilote Qwen vocal sans outils HP-Web ni chat texte.
+              </label>
+            )}
+          </div>
+        )}
         {/* Bouton Orbe Central */}
         <button
           onClick={callState === "idle" ? startLiveCallSession : stopLiveCallSession}
@@ -1709,7 +1794,8 @@ export default function DiagAssistLiveScreen({
               {msg.role === "model" && (
                 <button
                   type="button"
-                  onClick={() => speakText(msg.text, msg.id)}
+                  disabled={callState !== "idle"}
+                  onClick={() => { if (callState === "idle") speakText(msg.text, msg.id); }}
                   title="Écouter la réponse de DiagAssist"
                   style={{
                     marginLeft: "auto",
