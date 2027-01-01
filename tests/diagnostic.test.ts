@@ -4,8 +4,8 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { once } from 'node:events';
 import { Pool } from 'pg';
-import { DiagnosticService, OFFERS, resolveAction, slotTimes } from '../src/modules/diagnostic/core';
-import { registerDiagnostic, makeDiagnosticPdf } from '../src/modules/diagnostic/routes';
+import { DiagnosticService, OFFERS, reportData, resolveAction, slotTimes } from '../src/modules/diagnostic/core';
+import { registerDiagnostic, makeDiagnosticPdf, diagnosticReturnUrl } from '../src/modules/diagnostic/routes';
 import { registerJekoPayments } from '../src/modules/payments/jeko.routes';
 import { catchAsyncRoutes } from '../src/modules/security/runtime';
 
@@ -19,6 +19,14 @@ test('diagnostic deposits are rounded up, hours include Sunday, reports require 
   assert.equal(svc.publicBooking(b).report,null); assert.equal('staff_phone' in svc.publicBooking(b),false);
   assert.equal(svc.canReadReport({...b,paid:5000}),true);
   assert.equal(svc.canReadReport({...b,paid:5000,published_at:null}),false);
+});
+
+test('report draft can be incomplete but publication cannot; redirect preserves trusted origin',()=>{
+  assert.equal(reportData({controls:'Scan', publish:false}).conclusion,'');
+  assert.throws(()=>reportData({controls:'Scan', publish:true}));
+  assert.equal(new URL(diagnosticReturnUrl('https://diagassist.app','booking','payment')).origin,'https://diagassist.app');
+  assert.equal(new URL(diagnosticReturnUrl('https://diagnostic.diagassist.app','booking','payment')).pathname,'/');
+  assert.notEqual(new URL(diagnosticReturnUrl('https://evil.invalid','booking','payment')).origin,'https://evil.invalid');
 });
 
 test('diagnostic admin resolution only follows the allowed transitions', () => {
@@ -48,8 +56,9 @@ test('diagnostic PostgreSQL: booking race, verified deposit, balance, report acc
   const server=app.listen(0,'127.0.0.1'); await once(server,'listening');
   const url=`http://127.0.0.1:${(server.address() as any).port}`,nativeFetch=globalThis.fetch;
   const providerRequests:any[]=[];
+  let recoveryResponse:any=null;
   globalThis.fetch=(async(input:any,init:any)=>{
-    if(String(input).startsWith('https://api.jeko.africa/')) {const body=JSON.parse(init.body);providerRequests.push(body);return new Response(JSON.stringify({id:body.reference,redirectUrl:'https://example.invalid/pay'}));}
+    if(String(input).startsWith('https://api.jeko.africa/')) {if(init.method==='GET')return new Response(JSON.stringify(recoveryResponse));const body=JSON.parse(init.body);providerRequests.push(body);return new Response(JSON.stringify({id:body.reference,redirectUrl:'https://example.invalid/pay'}));}
     return nativeFetch(input,init);
   }) as typeof fetch;
   const request=(path:string,body?:any,phone='client')=>nativeFetch(url+'/api/diagnostic'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','x-test-phone':phone},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -63,6 +72,17 @@ test('diagnostic PostgreSQL: booking race, verified deposit, balance, report acc
     await pool.query("INSERT INTO diagnostic_staff(phone,name) VALUES('tech','Test technician'),('other','Other technician')");
     const slot=crypto.randomUUID(),date=new Date();date.setUTCDate(date.getUTCDate()+2);date.setUTCHours(9,0,0,0);
     await pool.query("INSERT INTO diagnostic_slots VALUES($1,'tech','domicile',$2,$3,true)",[slot,date,new Date(+date+3600000)]);
+    // Real HTTP routes for admin availability; only test data and future time slots.
+    assert.equal((await request('/admin/setup',undefined,'client')).status,403);
+    const extraDate=new Date(+date+86400000);
+    const adminSlot={phone:'tech',kind:'centre',start:extraDate.toISOString(),end:new Date(+extraDate+3600000).toISOString()};
+    assert.equal((await request('/admin/slots',adminSlot,'client')).status,403);
+    assert.equal((await request('/admin/slots',adminSlot,'admin')).status,200);
+    assert.equal((await request('/admin/slots',adminSlot,'admin')).status,409);
+    const available=(await request(`/slots?kind=centre&date=${extraDate.toISOString().slice(0,10)}`).then(r=>r.json())).slots;
+    assert.equal(available.length,1);
+    assert.equal((await request(`/admin/slots/${available[0].id}/close`,{},'admin')).status,200);
+    assert.equal((await request(`/slots?kind=centre&date=${extraDate.toISOString().slice(0,10)}`).then(r=>r.json())).slots.length,0);
     const body={kind:'domicile',requestKey:crypto.randomUUID(),slotId:slot,name:'Test client',brand:'Toyota',model:'Corolla',year:2020,address:'Test address',symptoms:'Test warning light',acceptTerms:true,price:1,minimum:1};
     const race=await Promise.all([request('/bookings',body),request('/bookings',{...body,requestKey:crypto.randomUUID()},'second')]);
     assert.deepEqual(race.map(r=>r.status).sort(),[201,409]);
@@ -78,6 +98,9 @@ test('diagnostic PostgreSQL: booking race, verified deposit, balance, report acc
     const duplicate=await Promise.all([webhook(p),webhook(p),webhook(p)]);assert.ok(duplicate.every(r=>r.status===200));
     assert.equal((await svc.booking(id)).paid,2000);assert.equal((await svc.booking(id)).state,'reserved');
     assert.equal((await request(`/team/bookings/${id}/start`,{},'tech')).status,200);
+    assert.equal((await request(`/team/bookings/${id}/report`,{controls:'Scan',publish:false},'tech')).status,200);
+    assert.equal((await svc.booking(id)).report.controls,'Scan');assert.equal((await svc.booking(id)).published_at,null);
+    assert.equal((await request(`/team/bookings/${id}/report`,{controls:'Scan',publish:true},'tech')).status,400);
     const report={controls:'Scan réalisé',conclusion:'Contrôle nécessaire',recommendations:'Vérifier le circuit',maintenanceNext:'Vidange à prévoir',publish:true};
     assert.equal((await request(`/team/bookings/${id}/report`,report,'tech')).status,200);
     assert.equal((await request(`/bookings/${id}`,undefined,winner).then(r=>r.json())).booking.report,null);
@@ -94,12 +117,25 @@ test('diagnostic PostgreSQL: booking race, verified deposit, balance, report acc
     await pool.query("UPDATE diagnostic_bookings SET expires_at=now()-interval '1 minute' WHERE id=$1",[late.id]);
     await svc.reserve('replacement',{...body,slotId:lateSlot,requestKey:crypto.randomUUID()});await svc.settle(latePay.reference,true);
     assert.equal((await svc.booking(late.id)).state,'review');assert.equal((await svc.booking(late.id)).payment_review,true);
-    // Paiement jamais ouvert chez Jèko : clôturé après le délai, la réservation peut encore payer.
+    // A stale creation can be a lost provider response; never create a second request blindly.
     const stuckSlot=crypto.randomUUID();await pool.query("INSERT INTO diagnostic_slots VALUES($1,'tech','domicile',$2,$3,true)",[stuckSlot,new Date(+date+14400000),new Date(+date+18000000)]);
     const stuck=await svc.reserve('stuck',{...body,slotId:stuckSlot,requestKey:crypto.randomUUID()});
     await pool.query("INSERT INTO diagnostic_payments(reference,booking_id,amount,status,created_at) VALUES('dgdi-stuck',$1,2000,'creating',now()-interval '1 hour')",[stuck.id]);
-    assert.equal((await request(`/bookings/${stuck.id}/pay`,{mode:'deposit',method:'wave'},'stuck')).status,200);
-    assert.equal((await pool.query("SELECT status FROM diagnostic_payments WHERE reference='dgdi-stuck'")).rows[0].status,'failed');
+    const before=providerRequests.length;
+    assert.equal((await request(`/bookings/${stuck.id}/pay`,{mode:'deposit',method:'wave'},'stuck')).status,409);
+    assert.equal(providerRequests.length,before);
+    assert.equal((await pool.query("SELECT status FROM diagnostic_payments WHERE reference='dgdi-stuck'")).rows[0].status,'creating');
+    const providerId=crypto.randomUUID();
+    recoveryResponse={id:providerId,reference:'wrong-ref',storeId:'test',status:'completed',transaction:{amount:{amount:200000,currency:'XOF'}}};
+    const recover={reference:'dgdi-stuck',providerId};
+    assert.equal((await request(`/admin/bookings/${stuck.id}/recover-payment`,recover,'stuck')).status,403);
+    assert.equal((await request(`/admin/bookings/${stuck.id}/recover-payment`,recover,'admin')).status,409);
+    recoveryResponse.reference='dgdi-stuck';
+    assert.equal((await request(`/admin/bookings/${stuck.id}/recover-payment`,recover,'admin')).status,200);
+    assert.equal((await svc.booking(stuck.id)).paid,2000);
+    assert.equal((await svc.booking(stuck.id)).state,'reserved');
+    assert.equal((await request(`/admin/bookings/${stuck.id}/recover-payment`,recover,'admin')).status,200);
+    assert.equal((await svc.booking(stuck.id)).paid,2000);
     // Réservation « review » : confirmation impossible sans minimum, remboursement puis clôture.
     assert.equal((await request(`/admin/bookings/${late.id}/resolve`,{action:'confirm'},'admin')).status,409);
     assert.equal((await request(`/admin/bookings/${late.id}/resolve`,{action:'refund'},'admin')).status,200);
