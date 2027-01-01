@@ -126,6 +126,9 @@ export interface RequestSummary {
   total?: number | null;
   amount?: number | null;
   amountAgreed?: number | null;
+  depositAmount?: number;
+  depositStatus?: PaymentStatus;
+  balanceAmount?: number;
   aiAnalysis?: string | null;
   createdAt?: number;
   [k: string]: unknown;
@@ -155,6 +158,7 @@ export interface Bid {
     location?: { lat: number; lng: number; updatedAt?: number } | null;
   };
   amount: number;
+  deposit?: number;
   etaMinutes: number;
   distanceKm: number;
   approximate?: boolean;

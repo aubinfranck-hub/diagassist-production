@@ -88,6 +88,7 @@ export function createAssistanceCore(deps: CoreDeps) {
         [s.code, s.label, s.description, s.sort]
       );
     }
+    await pool.query("UPDATE assistance_services SET enabled=false WHERE code='remorquage'");
     // Zone de lancement (Abidjan) : point de départ modifiable par l'admin, créé une seule fois.
     const z = await pool.query("SELECT 1 FROM assistance_zones LIMIT 1");
     if (!z.rowCount) {
@@ -197,7 +198,7 @@ export function createAssistanceCore(deps: CoreDeps) {
     const settings = await getSettings();
     const zones = await pool.query(`SELECT id FROM assistance_zones WHERE active`);
     const activeZoneIds = new Set(zones.rows.map((z) => z.id));
-    return s.rows.filter((x) => x.enabled).map((x) => {
+    return s.rows.filter((x) => x.enabled && x.code !== "remorquage").map((x) => {
       const ok = pros.rows.filter((p) => deps.isProSubscribed(p.phone) && p.specialties.includes(x.code) && p.zone_ids.some((z: number) => activeZoneIds.has(z)));
       const comp = ok.filter((p) => ["mobile", "both"].includes(p.mobility));
       const atelier = ok.filter((p) => ["garage", "both"].includes(p.mobility) && p.last_lat != null);
@@ -374,6 +375,7 @@ export function createAssistanceCore(deps: CoreDeps) {
   }
 
   async function assertServiceEnabled(service: string) {
+    if (service === "remorquage") throw new AssistanceError(400, "Le remorquage est exclu des prestations DiagAssist.", "TOWING_DISABLED");
     const r = await pool.query("SELECT enabled FROM assistance_services WHERE code=$1", [service]);
     if (!r.rowCount || !r.rows[0].enabled) throw new AssistanceError(400, "Ce service n'est pas proposé.");
   }
@@ -514,11 +516,18 @@ export function createAssistanceCore(deps: CoreDeps) {
     }
   }
 
+  async function assertNoDepositCommitment(c: PoolClient, r: any) {
+    if (r.deposit_status === "paye" || (await c.query("SELECT 1 FROM assistance_payments WHERE request_id=$1 AND purpose='deposit' AND status IN ('en_attente','annule','paye')", [r.id])).rowCount) {
+      throw new AssistanceError(409, "Acompte engagé : contactez DiagAssist pour régler l’annulation ou le remboursement avant toute modification.", "DEPOSIT_REVIEW");
+    }
+  }
+
   async function cancelRequest(id: string, actor: string, role: "client" | "pro" | "admin" | "systeme", reason: string) {
     let clientPhone = "", proPhone: string | null = null;
     await tx(async (c) => {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [id])).rows[0];
       if (!r || (role === "client" && r.client_phone !== actor)) throw new AssistanceError(404, "Demande introuvable.");
+      await assertNoDepositCommitment(c, r);
       if (!canTransition(r.status, "annulee")) throw new AssistanceError(409, "Cette demande ne peut plus être annulée.");
       if (role === "client" && !CLIENT_CANCELLABLE.includes(r.status)) throw new AssistanceError(409, "L'intervention a commencé : contactez l'assistance DiagAssist pour l'annuler.");
       const now = Date.now();
@@ -570,7 +579,7 @@ export function createAssistanceCore(deps: CoreDeps) {
     let noneFor: string | null = null;
     await tx(async (c) => {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
-      if (!r || r.status !== "recherche") return;
+      if (!r || r.status !== "recherche" || r.service === "remorquage") return;
       const now = Date.now();
       await c.query(`UPDATE assistance_offers SET status='expiree', responded_at=$2 WHERE request_id=$1 AND ((status='envoyee' AND expires_at<=$2) OR (status='offre_faite' AND bid_expires_at<=$2))`, [requestId, now]);
       const open = await c.query(`SELECT 1 FROM assistance_offers WHERE request_id=$1 AND status IN ('envoyee','offre_faite')`, [requestId]);
@@ -653,7 +662,7 @@ export function createAssistanceCore(deps: CoreDeps) {
 
   // Offre (ou révision) d'un mécanicien : montant dans la fourchette du service, ETA facultatif. Une seule offre par
   // proposition, modifiable tant qu'elle n'est ni retenue ni expirée. La demande reste en `recherche`.
-  async function bidOffer(offerId: number, proPhone: string, input: { amount?: unknown; etaMinutes?: unknown }) {
+  async function bidOffer(offerId: number, proPhone: string, input: { amount?: unknown; etaMinutes?: unknown; deposit?: unknown }) {
     const amount = Number(input?.amount);
     if (input?.amount === undefined || input?.amount === null || input?.amount === "" || !Number.isInteger(amount)) throw new AssistanceError(400, "Indiquez votre prix en F CFA (nombre entier).", "BID_INVALID");
     let eta: number | null = null;
@@ -686,6 +695,9 @@ export function createAssistanceCore(deps: CoreDeps) {
       const pro = chk.pro;
       const range = bidRange(settings.tariffs[r.service]);
       if (amount < range.min || amount > range.max) throw new AssistanceError(400, `Votre offre doit être comprise entre ${range.min} et ${range.max} F CFA.`, "BID_OUT_OF_RANGE");
+      await assertServiceEnabled(r.service);
+      const deposit = r.mode === "atelier" ? 0 : Number(input.deposit);
+      if (r.mode !== "atelier" && (!Number.isInteger(deposit) || deposit < Math.ceil(amount / 3) || deposit > amount)) throw new AssistanceError(400, "Indiquez un acompte couvrant le déplacement, entre un tiers et le total de votre offre.", "DEPOSIT_INVALID");
       // ETA approximatif par défaut : dépannage = du mécanicien au client ; atelier = du client au garage.
       let km = Number(o.distance_km) || 0;
       if (pro.last_lat != null && pro.last_lng != null) km = haversineKm(r.lat, r.lng, pro.last_lat, pro.last_lng);
@@ -693,8 +705,8 @@ export function createAssistanceCore(deps: CoreDeps) {
       revised = o.status === "offre_faite";
       validUntil = now + settings.bid_valid_s * 1000;
       await c.query(
-        `UPDATE assistance_offers SET status='offre_faite', bid_amount=$2, bid_eta_min=$3, bid_at=$4, bid_expires_at=$5, bid_revised=bid_revised OR $6, responded_at=$4 WHERE id=$1`,
-        [offerId, amount, finalEta, now, validUntil, revised]
+        `UPDATE assistance_offers SET status='offre_faite', bid_amount=$2, bid_eta_min=$3, bid_at=$4, bid_expires_at=$5, bid_revised=bid_revised OR $6, responded_at=$4, bid_deposit=$7 WHERE id=$1`,
+        [offerId, amount, finalEta, now, validUntil, revised, deposit]
       );
       await logEvent(c, r.id, proPhone, "pro", revised ? "offre_revisee" : "offre_prix", { meta: { amount, etaMinutes: finalEta } });
       clientPhone = r.client_phone; atelier = r.mode === "atelier";
@@ -724,7 +736,10 @@ export function createAssistanceCore(deps: CoreDeps) {
         failure = new AssistanceError(409, chk.message, chk.code);
         return;
       }
+      await assertServiceEnabled(r.service);
       proPhone = o.pro_phone; amount = Number(o.bid_amount); atelier = r.mode === "atelier";
+      const deposit = atelier ? 0 : Number(o.bid_deposit);
+      if (!atelier && (!Number.isInteger(deposit) || deposit < Math.ceil(amount/3) || deposit > amount)) throw new AssistanceError(409, "Cette offre doit être actualisée avec un acompte de déplacement.", "DEPOSIT_INVALID");
       const rest = await c.query(`SELECT pro_phone FROM assistance_offers WHERE request_id=$1 AND id<>$2 AND status IN ('envoyee','offre_faite')`, [requestId, offerId]);
       others = rest.rows.map((x) => x.pro_phone);
       await c.query(`UPDATE assistance_offers SET status='acceptee', responded_at=$2 WHERE id=$1`, [offerId, now]);
@@ -732,8 +747,8 @@ export function createAssistanceCore(deps: CoreDeps) {
       await c.query(`INSERT INTO assistance_assignments (request_id, pro_phone, assigned_at, assigned_by) VALUES ($1,$2,$3,$4)`, [requestId, proPhone, now, clientPhone]);
       // Atelier : double accord atteint (le pro s'est engagé en faisant son offre, le client valide) → visite confirmée d'emblée.
       await c.query(
-        `UPDATE assistance_requests SET status='affectee', assigned_phone=$2, assigned_at=$3, updated_at=$3, amount_due=$4, visit_status=$5 WHERE id=$1`,
-        [requestId, proPhone, now, amount, atelier ? "confirmee" : "aucune"]
+        `UPDATE assistance_requests SET status='affectee', assigned_phone=$2, assigned_at=$3, updated_at=$3, amount_due=$4, visit_status=$5, deposit_amount=$6, deposit_status='aucun', deposit_offer_id=$7 WHERE id=$1`,
+        [requestId, proPhone, now, amount, atelier ? "confirmee" : "aucune", deposit, atelier ? null : offerId]
       );
       await logEvent(c, requestId, clientPhone, "client", "selection_offre", { from: "recherche", to: "affectee", meta: { pro: proPhone, amount, mode: r.mode, offer: offerId } });
       if (atelier) await logEvent(c, requestId, clientPhone, "client", "visite_confirmee", { meta: { pro: proPhone, via: "selection_offre" } });
@@ -757,6 +772,9 @@ export function createAssistanceCore(deps: CoreDeps) {
     await tx(async (c) => {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
       if (!r) throw new AssistanceError(404, "Demande introuvable.");
+      await assertServiceEnabled(r.service);
+      await assertNoDepositCommitment(c, r);
+      if (r.mode !== "atelier") throw new AssistanceError(409, "En déplacement, le client doit choisir lui-même une offre avec acompte.", "DEPOSIT_REQUIRED");
       if (!["recherche", "sans_disponibilite", "affectee", "en_route", "sur_place"].includes(r.status)) throw new AssistanceError(409, "Cette demande ne peut plus être réaffectée.");
       const pro = (await c.query("SELECT * FROM assistance_pros WHERE phone=$1 FOR UPDATE", [proPhone])).rows[0];
       if (!pro || pro.validation_status !== "valide") throw new AssistanceError(400, "Ce professionnel n'est pas validé.");
@@ -787,6 +805,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
       if (!r) throw new AssistanceError(404, "Demande introuvable.");
       if (expectedPro && r.assigned_phone !== expectedPro) throw new AssistanceError(404, "Mission introuvable.");
+      await assertNoDepositCommitment(c, r);
       if (!["sans_disponibilite", "recherche", "affectee", "en_route", "sur_place"].includes(r.status)) throw new AssistanceError(409, "Cette demande ne peut plus être relancée.");
       const now = Date.now();
       await c.query(`UPDATE assistance_offers SET status='annulee', responded_at=$2 WHERE request_id=$1 AND status IN ('envoyee','offre_faite','acceptee')`, [requestId, now]);
@@ -794,7 +813,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       // Le prix convenu était propre à ce mécanicien : retour au tarif affiché pour la nouvelle recherche.
       const tariff = (await getSettings()).tariffs[r.service]?.indicatif ?? 0;
       await c.query(`UPDATE assistance_quotes SET status='remplace' WHERE request_id=$1 AND status IN ('propose','accepte')`, [requestId]);
-      await c.query(`UPDATE assistance_requests SET status='recherche', assigned_phone=NULL, assigned_at=NULL, search_started_at=$2, updated_at=$2, visit_status='aucune', amount_due=$3, quote_status='aucun' WHERE id=$1`, [requestId, now, tariff]);
+      await c.query(`UPDATE assistance_requests SET status='recherche', assigned_phone=NULL, assigned_at=NULL, search_started_at=$2, updated_at=$2, visit_status='aucune', amount_due=$3, quote_status='aucun', deposit_amount=0, deposit_status='aucun', deposit_offer_id=NULL WHERE id=$1`, [requestId, now, tariff]);
       await logEvent(c, requestId, actor, role, role === "pro" ? "desistement" : "relance_recherche", { from: r.status, to: "recherche", reason });
       prevPro = r.assigned_phone; clientPhone = r.client_phone;
     });
@@ -812,6 +831,8 @@ export function createAssistanceCore(deps: CoreDeps) {
       if (!["en_route", "sur_place", "en_intervention", "terminee"].includes(to)) throw new AssistanceError(400, "Étape invalide.");
       const atelier = r.mode === "atelier";
       if (atelier && r.visit_status !== "confirmee") throw new AssistanceError(409, "Le client n'a pas encore confirmé sa venue : la mission ne peut pas avancer.", "VISIT_NOT_CONFIRMED");
+      if (r.service === "remorquage") throw new AssistanceError(409, "Le remorquage est exclu.", "TOWING_DISABLED");
+      if (!atelier && to === "en_route" && (r.deposit_status !== "paye" || !(r.deposit_amount > 0))) throw new AssistanceError(409, "Le départ est bloqué tant que l’acompte de déplacement n’est pas confirmé.", "DEPOSIT_REQUIRED");
       if (atelier && to === "en_route") throw new AssistanceError(409, "En mode atelier, c'est le client qui indique son départ.", "CLIENT_TRAVELS");
       // Atelier : si le client arrive sans avoir appuyé sur « Je pars », le pro peut marquer son arrivée directement.
       const direct = atelier && r.status === "affectee" && to === "sur_place";
@@ -832,6 +853,7 @@ export function createAssistanceCore(deps: CoreDeps) {
         `UPDATE assistance_requests SET status=$2, amount_due=$3, updated_at=$4, completed_at=$5 WHERE id=$1`,
         [requestId, to, amountDue, now, to === "terminee" ? now : r.completed_at]
       );
+      if (to === "terminee" && r.deposit_status === "paye" && amountDue === r.deposit_amount) await c.query("UPDATE assistance_requests SET payment_status='paye' WHERE id=$1",[requestId]);
       await logEvent(c, requestId, admin || proPhone, admin ? "admin" : "pro", "etape", { from: r.status, to });
       clientPhone = r.client_phone; prev = r.status;
     });
@@ -980,25 +1002,29 @@ export function createAssistanceCore(deps: CoreDeps) {
     const reservation = await tx(async (c) => {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
       if (!r || r.client_phone !== clientPhone) throw new AssistanceError(404, "Demande introuvable.");
-      if (r.status !== "terminee") throw new AssistanceError(409, "Le paiement s'ouvre une fois l'intervention terminée.");
-      if (r.payment_status === "paye") throw new AssistanceError(409, "Cette intervention est déjà payée.");
-      if (!(r.amount_due > 0)) throw new AssistanceError(409, "Aucun montant à payer.");
+      const deposit = r.mode !== "atelier" && r.status === "affectee";
+      const purpose = deposit ? "deposit" : "balance";
+      if (!deposit && r.status !== "terminee") throw new AssistanceError(409, "Le solde s’ouvre une fois l’intervention terminée.");
+      if (r.service === "remorquage") throw new AssistanceError(409, "Le remorquage est exclu.");
+      if ((deposit ? r.deposit_status : r.payment_status) === "paye") throw new AssistanceError(409, "Ce règlement est déjà payé.");
+      const amount = deposit ? Number(r.deposit_amount) : Number(r.amount_due) - (r.deposit_status === "paye" ? Number(r.deposit_amount) : 0);
+      if (!(amount > 0)) throw new AssistanceError(409, "Aucun montant à payer.");
       if (!deps.jeko?.isConfigured()) throw new AssistanceError(503, "Le paiement en ligne n'est pas encore activé. Réessayez plus tard.", "PAYMENT_NOT_CONFIGURED");
-      const pending = (await c.query(`SELECT * FROM assistance_payments WHERE request_id=$1 AND status='en_attente' AND provider='jeko' ORDER BY created_at DESC LIMIT 1`, [requestId])).rows[0];
+      const pending = (await c.query(`SELECT * FROM assistance_payments WHERE request_id=$1 AND status='en_attente' AND provider='jeko' AND purpose=$2 ORDER BY created_at DESC LIMIT 1`, [requestId,purpose])).rows[0];
       if (pending && pending.method === method && pending.redirect_url) return { existing: true as const, reference: pending.reference, redirectUrl: pending.redirect_url };
       if (pending) throw new AssistanceError(409, "Un paiement attend confirmation. Vérifiez le paiement existant avant de réessayer.", "PAYMENT_PENDING");
       // Une ancienne référence annulée localement peut encore être encaissée par le prestataire.
-      const unresolved = (await c.query(`SELECT 1 FROM assistance_payments WHERE request_id=$1 AND status='annule' AND provider='jeko' LIMIT 1`, [requestId])).rowCount;
+      const unresolved = (await c.query(`SELECT 1 FROM assistance_payments WHERE request_id=$1 AND status='annule' AND provider='jeko' AND purpose=$2 LIMIT 1`, [requestId,purpose])).rowCount;
       if (unresolved) throw new AssistanceError(409, "Un ancien paiement doit être vérifié par DiagAssist avant tout nouveau règlement.", "PAYMENT_REVIEW");
       const reference = `dgas-${requestId}-${crypto.randomBytes(4).toString("hex")}`;
       const now = Date.now();
       await c.query(
-        `INSERT INTO assistance_payments (reference, request_id, payer_phone, pro_phone, method, provider, amount, status, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'jeko',$6,'en_attente',$7,$7)`,
-        [reference, requestId, clientPhone, r.assigned_phone, method, r.amount_due, now]
+        `INSERT INTO assistance_payments (reference, request_id, payer_phone, pro_phone, method, provider, amount, status, created_at, updated_at, purpose, deposit_offer_id) VALUES ($1,$2,$3,$4,$5,'jeko',$6,'en_attente',$7,$7,$8,$9)`,
+        [reference, requestId, clientPhone, r.assigned_phone, method, amount, now, purpose, deposit ? r.deposit_offer_id : null]
       );
-      await c.query(`UPDATE assistance_requests SET payment_status='en_attente', updated_at=$2 WHERE id=$1`, [requestId, now]);
-      await logEvent(c, requestId, clientPhone, "client", "paiement_initie", { meta: { reference, method, amount: r.amount_due } });
-      return { existing: false as const, reference, amount: Number(r.amount_due) };
+      await c.query(`UPDATE assistance_requests SET ${deposit ? 'deposit_status' : 'payment_status'}='en_attente', updated_at=$2 WHERE id=$1`, [requestId, now]);
+      await logEvent(c, requestId, clientPhone, "client", "paiement_initie", { meta: { reference, method, amount, purpose } });
+      return { existing: false as const, reference, amount };
     });
     if (reservation.existing) return { reference: reservation.reference, redirectUrl: reservation.redirectUrl, paymentStatus: "en_attente" };
     const { reference, amount } = reservation;
@@ -1024,13 +1050,17 @@ export function createAssistanceCore(deps: CoreDeps) {
   async function applyPaymentResult(reference: string, outcome: "paye" | "echoue", by: string) {
     let newlyAllocated = false;
     await tx(async (c) => {
+      const id = (await c.query("SELECT request_id FROM assistance_payments WHERE reference=$1", [reference])).rows[0]?.request_id;
+      if (!id) return;
+      const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [id])).rows[0];
       const p = (await c.query("SELECT * FROM assistance_payments WHERE reference=$1 FOR UPDATE", [reference])).rows[0];
-      if (!p) return;
+      if (!p || !r) return;
       if (!["en_attente", "annule"].includes(p.status) && !(outcome === "paye" && p.status === "echoue")) return; // succès tardif à comptabiliser, autres rejeux sans effet
-      const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [p.request_id])).rows[0];
+      const deposit = p.purpose === "deposit";
+      const field = deposit ? "deposit_status" : "payment_status";
       const now = Date.now();
       if (outcome === "paye") {
-        const dup = r.payment_status === "paye";
+        const dup = r[field] === "paye" || (deposit && (r.status !== "affectee" || p.amount !== r.deposit_amount || p.pro_phone !== r.assigned_phone || p.deposit_offer_id !== r.deposit_offer_id));
         if (dup) {
           // Second règlement pour une intervention déjà payée : enregistré mais sans commission ni reversement (à rembourser).
           await c.query(`UPDATE assistance_payments SET status='paye', commission_pct=NULL, commission_amount=0, pro_amount=0, payout_status=NULL, confirmed_by=$2, updated_at=$3 WHERE reference=$1`, [reference, by, now]);
@@ -1043,21 +1073,21 @@ export function createAssistanceCore(deps: CoreDeps) {
             `UPDATE assistance_payments SET status='paye', commission_pct=$2, commission_amount=$3, pro_amount=$4, payout_status='a_reverser', pro_phone=COALESCE(pro_phone,$5), confirmed_by=$6, updated_at=$7 WHERE reference=$1`,
             [reference, pct, commission, p.amount - commission, r.assigned_phone, by, now]
           );
-          await c.query(`UPDATE assistance_requests SET payment_status='paye', updated_at=$2 WHERE id=$1`, [p.request_id, now]);
+          await c.query(`UPDATE assistance_requests SET ${field}='paye', updated_at=$2 WHERE id=$1`, [p.request_id, now]);
         }
-        await logEvent(c, p.request_id, by, by === "jeko" ? "systeme" : "admin", dup ? "double_paiement_detecte" : "paiement_confirme", { meta: { reference, amount: p.amount } });
+        await logEvent(c, p.request_id, by, by === "jeko" ? "systeme" : "admin", dup ? "double_paiement_detecte" : deposit ? "acompte_confirme" : "paiement_confirme", { meta: { reference, amount: p.amount } });
       } else {
         await c.query(`UPDATE assistance_payments SET status='echoue', updated_at=$2 WHERE reference=$1`, [reference, now]);
-        if (r.payment_status !== "paye") {
-          const other = (await c.query(`SELECT 1 FROM assistance_payments WHERE request_id=$1 AND reference<>$2 AND status='en_attente'`, [p.request_id, reference])).rowCount;
-          if (!other) await c.query(`UPDATE assistance_requests SET payment_status='echoue', updated_at=$2 WHERE id=$1`, [p.request_id, now]);
+        if (r[field] !== "paye") {
+          const other = (await c.query(`SELECT 1 FROM assistance_payments WHERE request_id=$1 AND reference<>$2 AND status='en_attente' AND purpose=$3`, [p.request_id, reference,p.purpose])).rowCount;
+          if (!other) await c.query(`UPDATE assistance_requests SET ${field}='echoue', updated_at=$2 WHERE id=$1`, [p.request_id, now]);
         }
         await logEvent(c, p.request_id, by, "systeme", "paiement_echoue", { meta: { reference } });
       }
     });
-    const pay = (await pool.query("SELECT request_id, payer_phone, pro_phone, pro_amount, payout_status FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
+    const pay = (await pool.query("SELECT request_id, payer_phone, pro_phone, pro_amount, payout_status, purpose FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
     if (pay && newlyAllocated && outcome === "paye" && pay.payout_status === "a_reverser") {
-      if (pay.pro_phone) await notify(pay.pro_phone, pay.request_id, "paiement_recu", "Paiement reçu", `Le client a réglé l'intervention : ${pay.pro_amount} F CFA vous seront reversés par DiagAssist.`, true);
+      if (pay.pro_phone) await notify(pay.pro_phone, pay.request_id, pay.purpose === "deposit" ? "acompte_recu" : "paiement_recu", pay.purpose === "deposit" ? "Acompte reçu : départ autorisé" : "Paiement reçu", `${pay.purpose === "deposit" ? "Le client a réglé l’acompte" : "Le client a réglé le solde"} : ${pay.pro_amount} F CFA vous seront reversés par DiagAssist.`, true);
       await notify(pay.payer_phone, pay.request_id, "paiement_confirme", "Paiement confirmé", "Merci, votre paiement est bien enregistré.");
     }
   }
@@ -1152,7 +1182,7 @@ export function createAssistanceCore(deps: CoreDeps) {
   }
 
   const paymentView = (x: any, forPro = false) => x ? {
-    reference: x.reference, method: x.method, amount: x.amount, status: x.status,
+    reference: x.reference, method: x.method, amount: x.amount, status: x.status, purpose: x.purpose,
     ...(forPro ? { commissionAmount: x.commission_amount, proAmount: x.pro_amount, payoutStatus: x.payout_status, payoutAt: x.payout_at ? Number(x.payout_at) : null } : {}),
     redirectUrl: !forPro && x.status === "en_attente" ? x.redirect_url : null, updatedAt: Number(x.updated_at),
   } : null;
@@ -1232,7 +1262,7 @@ export function createAssistanceCore(deps: CoreDeps) {
   const summary = (r: any, serviceLabel?: string, tariffs?: Settings["tariffs"]) => ({
     id: r.id, status: r.status, statusLabel: statusLabelFor(r), mode: r.mode as RequestMode, immobilised: r.immobilised !== false, visitStatus: r.visit_status as string,
     service: r.service, serviceLabel: serviceLabel || r.service, tariff: tariffs?.[r.service]?.indicatif ?? null,
-    vehicle: r.vehicle, symptoms: r.symptoms, quoteStatus: r.quote_status, paymentStatus: r.payment_status as string, amountAgreed: r.amount_due,
+    vehicle: r.vehicle, symptoms: r.symptoms, quoteStatus: r.quote_status, paymentStatus: r.payment_status as string, amountAgreed: r.amount_due, depositAmount: r.deposit_amount, depositStatus: r.deposit_status, balanceAmount: Math.max(0, Number(r.amount_due) - (r.deposit_status === "paye" ? Number(r.deposit_amount) : 0)),
     createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), manualRequested: r.manual_requested,
   });
 
@@ -1264,7 +1294,7 @@ export function createAssistanceCore(deps: CoreDeps) {
   // Atelier : la position du garage est exacte et réservée au client propriétaire (appelé uniquement par clientDetail).
   async function clientBids(r: any, settings: Settings) {
     const rows = (await pool.query(
-      `SELECT o.id, o.pro_phone, o.distance_km, o.bid_amount, o.bid_eta_min, o.bid_at, o.bid_expires_at, o.bid_revised,
+      `SELECT o.id, o.pro_phone, o.distance_km, o.bid_amount, o.bid_deposit, o.bid_eta_min, o.bid_at, o.bid_expires_at, o.bid_revised,
               p.display_name, p.garage_name, p.specialties, p.last_lat, p.last_lng, p.last_loc_at, p.available
        FROM assistance_offers o JOIN assistance_pros p ON p.phone=o.pro_phone
        WHERE o.request_id=$1 AND o.status='offre_faite' AND o.bid_expires_at>$2 AND p.validation_status='valide'`,
@@ -1295,7 +1325,7 @@ export function createAssistanceCore(deps: CoreDeps) {
             trainings: tr.rows.filter((y) => y.pro_phone === x.pro_phone).map((y) => ({ title: y.title, issuer: y.issuer })),
             ...(atelier && x.last_lat != null ? { location: { lat: x.last_lat, lng: x.last_lng, updatedAt: Number(x.last_loc_at) } } : {}),
           },
-          amount: Number(x.bid_amount), etaMinutes: Number(x.bid_eta_min), distanceKm: Math.round(km * 10) / 10, approximate: true as const,
+          amount: Number(x.bid_amount), deposit: Number(x.bid_deposit || 0), etaMinutes: Number(x.bid_eta_min), distanceKm: Math.round(km * 10) / 10, approximate: true as const,
           validUntil: Number(x.bid_expires_at), isRevised: !!x.bid_revised, sentAt: Number(x.bid_at),
         };
       })
@@ -1314,7 +1344,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       pool.query(`SELECT at, type, to_status FROM assistance_events WHERE request_id=$1 ORDER BY at, id`, [id]),
       pool.query(`SELECT id, kind, mime, size FROM assistance_media WHERE request_id=$1 ORDER BY created_at`, [id]),
       pool.query(`SELECT rating, comment, created_at FROM assistance_reviews WHERE request_id=$1`, [id]),
-      pool.query(`SELECT reference, method, amount, status, created_at, updated_at, redirect_url FROM assistance_payments WHERE request_id=$1 ORDER BY created_at DESC LIMIT 1`, [id]),
+      pool.query(`SELECT reference, method, amount, status, created_at, updated_at, redirect_url, purpose FROM assistance_payments WHERE request_id=$1 AND purpose=$2 ORDER BY created_at DESC LIMIT 1`, [id,r.mode !== "atelier" && r.status === "affectee" ? "deposit" : "balance"]),
     ]);
     const atelier = r.mode === "atelier";
     let pro: any = null;
@@ -1362,13 +1392,14 @@ export function createAssistanceCore(deps: CoreDeps) {
       media: media.rows,
       review: hasReview ? { rating: review.rows[0].rating, comment: review.rows[0].comment } : null,
       allowed: {
-        cancel: CLIENT_CANCELLABLE.includes(r.status),
+        cancel: CLIENT_CANCELLABLE.includes(r.status) && !["en_attente","paye"].includes(r.deposit_status),
         retry: r.status === "sans_disponibilite",
         manual: ["recherche", "sans_disponibilite"].includes(r.status) && !r.manual_requested,
         review: r.status === "terminee" && !hasReview,
         claim: !!r.assigned_phone,
         decideQuote: r.quote_status === "propose" && ACTIVE_MISSION_STATUSES.includes(r.status),
         pay: r.status === "terminee" && r.amount_due > 0 && r.payment_status !== "paye",
+        depositPay: !atelier && r.status === "affectee" && r.deposit_amount > 0 && r.deposit_status !== "paye",
         selectBid: r.status === "recherche" && bids.length > 0,
         confirmVisit: atelier && r.status === "affectee" && r.visit_status === "proposee",
         leaving: atelier && r.status === "affectee" && r.visit_status === "confirmee",
@@ -1382,7 +1413,7 @@ export function createAssistanceCore(deps: CoreDeps) {
     const labels = await serviceLabels();
     const now = Date.now();
     const o = await pool.query(
-      `SELECT o.id, o.request_id, o.status AS ostatus, o.distance_km, o.expires_at, o.bid_amount, o.bid_eta_min, o.bid_expires_at, o.responded_at,
+      `SELECT o.id, o.request_id, o.status AS ostatus, o.distance_km, o.expires_at, o.bid_amount, o.bid_deposit, o.bid_eta_min, o.bid_expires_at, o.responded_at,
               r.service, r.mode, r.vehicle, r.symptoms, r.ai_analysis, r.lat, r.lng, r.status AS rstatus, r.assigned_phone
        FROM assistance_offers o JOIN assistance_requests r ON r.id=o.request_id
        WHERE o.pro_phone=$1 AND (
@@ -1399,7 +1430,7 @@ export function createAssistanceCore(deps: CoreDeps) {
         id: x.id, requestId: x.request_id, service: x.service, serviceLabel: labels[x.service] || x.service, vehicle: x.vehicle, symptoms: x.symptoms,
         aiAnalysis: x.ai_analysis, mode: x.mode as RequestMode, status, canBid: status === "ouverte" || status === "offre_envoyee",
         tariff, indicativeAmount: tariff, range: bidRange(settings.tariffs[x.service]),
-        myBid: x.bid_amount != null ? { amount: Number(x.bid_amount), etaMinutes: Number(x.bid_eta_min), validUntil: Number(x.bid_expires_at) } : null,
+        myBid: x.bid_amount != null ? { amount: Number(x.bid_amount), deposit: Number(x.bid_deposit || 0), etaMinutes: Number(x.bid_eta_min), validUntil: Number(x.bid_expires_at) } : null,
         // Atelier : le client se déplace, sa position n'est d'aucune utilité au garage → rien n'est exposé, seulement la distance.
         approxPosition: x.mode === "atelier" ? null : approxPosition(x.lat, x.lng), distanceKm: Math.round(x.distance_km * 10) / 10,
         expiresAt: Number(status === "ouverte" ? x.expires_at : x.bid_expires_at ?? x.expires_at),
@@ -1449,12 +1480,12 @@ export function createAssistanceCore(deps: CoreDeps) {
       tariffs: s.tariffs[r.service] || {},
       allowed: {
         // Atelier : tant que le client n'a pas confirmé, rien n'avance ; ensuite c'est le client qui « part ».
-        enRoute: !atelier && r.status === "affectee",
+        enRoute: !atelier && r.status === "affectee" && r.deposit_amount > 0 && r.deposit_status === "paye",
         surPlace: r.status === "en_route" ? (!atelier || r.visit_status === "confirmee") : atelier && r.status === "affectee" && r.visit_status === "confirmee",
         enIntervention: r.status === "sur_place" && (!atelier || r.visit_status === "confirmee") && canStartWork(r),
         terminer: r.status === "en_intervention" && r.quote_status !== "propose",
         quote: ["sur_place", "en_intervention"].includes(r.status) && r.quote_status !== "propose",
-        release: ["affectee", "en_route", "sur_place"].includes(r.status),
+        release: ["affectee", "en_route", "sur_place"].includes(r.status) && !["en_attente","paye"].includes(r.deposit_status),
       },
     };
   }

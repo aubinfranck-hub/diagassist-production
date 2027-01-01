@@ -30,6 +30,8 @@ export interface ProMission {
   visitStatus?: string;
   tariff?: number | null;
   amountAgreed?: number | null;
+  depositAmount?: number;
+  depositStatus?: string;
   amount_due?: number | null;
   allowed?: { enRoute?: boolean; surPlace?: boolean; enIntervention?: boolean; terminer?: boolean; quote?: boolean; release?: boolean };
   payment?: {
@@ -142,6 +144,7 @@ export default function MechanicMission({
 
         {/* Étapes de la mission */}
         <div className="space-y-2 pt-1">
+          {!atelier && st === "affectee" && <p className="text-sm font-bold text-amber-300">{mission.depositStatus === "paye" ? "Acompte confirmé, vous pouvez partir." : "Attendez la confirmation de l’acompte de déplacement avant de partir."}</p>}
           {!atelier && st === "affectee" && <button className={btnPrimary} disabled={!!busy || !can("enRoute")} onClick={() => setStatus("en_route")}>{busy === "en_route" && <Loader2 className="w-5 h-5 animate-spin" />} Je pars</button>}
           {!atelier && st === "en_route" && <button className={btnPrimary} disabled={!!busy || !can("surPlace")} onClick={() => setStatus("sur_place")}>{busy === "sur_place" && <Loader2 className="w-5 h-5 animate-spin" />} Je suis arrivé</button>}
           {atelier && awaitingClient && <button className={btnPrimary} disabled>En attente du client…</button>}

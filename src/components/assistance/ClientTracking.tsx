@@ -79,8 +79,9 @@ export default function ClientTracking({
 
   // Paiement : on interroge le serveur tant que le règlement n'est pas confirmé (webhook Jèko / réconciliation).
   const payWatchStart = useRef(Date.now());
-  const payStatus0 = detail?.request.paymentStatus;
-  const payWatching = status0 === "terminee" && payStatus0 !== "paye" && payStatus0 !== "echoue"
+  const depositPhase = status0 === "affectee" && detail?.request.mode !== "atelier";
+  const payStatus0 = depositPhase ? detail?.request.depositStatus : detail?.request.paymentStatus;
+  const payWatching = (status0 === "terminee" || depositPhase) && payStatus0 !== "paye" && payStatus0 !== "echoue"
     && (!!paymentReturn || payStatus0 === "en_attente") && Date.now() - payWatchStart.current < 180000;
   usePolling(async () => {
     await api(`/requests/${requestId}/payment`);
@@ -423,6 +424,18 @@ export default function ClientTracking({
         </div>
       )}
 
+      {!atelier && st === "affectee" && (
+        <div className="space-y-2">
+          <Notice tone="info">Acompte de déplacement : il est déduit du prix total. Le mécanicien ne pourra partir qu’après confirmation du paiement. Toute annulation après paiement passe par DiagAssist.</Notice>
+          {Number(r.depositAmount) > 0 ? <PaymentPanel requestId={requestId}
+            amount={Number(r.depositAmount)} paymentStatus={r.depositStatus}
+            redirectUrl={detail.payment?.redirectUrl || null} methods={status?.paymentMethods}
+            notConfigured={!!status && !status.paymentConfigured} canPay={r.depositStatus !== "paye"}
+            watching={payWatching} returned={!!paymentReturn}
+            onCheck={() => act("check", async () => { await api(`/requests/${requestId}/payment`); })} checking={busy === "check"} />
+            : <Notice tone="info">Cette ancienne affectation doit être relancée avec une offre précisant l’acompte. Contactez DiagAssist.</Notice>}
+        </div>
+      )}
       {/* Fin : paiement dans l'appli */}
       {st === "terminee" && (
         <>
@@ -430,10 +443,11 @@ export default function ClientTracking({
             <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
             <h2 className="text-xl font-black text-white">{title}</h2>
           </div>
+          {Number(r.depositAmount) > 0 && r.depositStatus === "paye" && <Notice tone="info">Total : {formatXOF(amountAgreed)} · Acompte confirmé : −{formatXOF(r.depositAmount)} · Solde : {formatXOF(r.balanceAmount ?? 0)}</Notice>}
           {amountAgreed > 0 ? (
             <PaymentPanel
               requestId={requestId}
-              amount={amountAgreed}
+              amount={r.balanceAmount ?? amountAgreed}
               paymentStatus={r.paymentStatus}
               redirectUrl={detail.payment?.redirectUrl || null}
               methods={status?.paymentMethods}

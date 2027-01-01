@@ -96,7 +96,7 @@ function ServicesBlock() {
               <input className={`${inputCls} !w-56`} value={labels[s.code] ?? ""} onChange={(e) => setLabels((l) => ({ ...l, [s.code]: e.target.value }))} placeholder="Libellé" />
               <span className={s.enabled ? "text-emerald-400" : "text-slate-500"}>{s.enabled ? "Activé" : "Désactivé"}</span>
               <button className={btnGhost} disabled={busy === s.code} onClick={() => save(s, !!s.enabled)}>Enregistrer le libellé</button>
-              <button className={s.enabled ? btnDanger : btnPrimary} disabled={busy === s.code} onClick={() => save(s, !s.enabled)}>{s.enabled ? "Désactiver" : "Activer"}</button>
+              <button className={s.enabled ? btnDanger : btnPrimary} disabled={busy === s.code || s.code === "remorquage"} onClick={() => save(s, !s.enabled)}>{s.enabled ? "Désactiver" : "Activer"}</button>
             </div>
           ))}
         </div>

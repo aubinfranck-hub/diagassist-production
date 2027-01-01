@@ -532,10 +532,11 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
   }));
   app.get(A("/services"), ...adm, wrap(async (_req, res) => {
     const [s, status] = await Promise.all([core!.pool.query("SELECT code, label, description, enabled FROM assistance_services ORDER BY sort, code"), core!.servicesStatus()]);
-    res.json({ success: true, services: s.rows.map((x) => ({ ...x, proCount: status.find((y) => y.code === x.code)?.proCount ?? 0 })) });
+    res.json({ success: true, services: s.rows.map((x) => ({ ...x, enabled: x.code !== "remorquage" && x.enabled, proCount: status.find((y) => y.code === x.code)?.proCount ?? 0 })) });
   }));
   app.patch(A("/services/:code"), ...adm, writeLimiter, wrap(async (req, res) => {
     if (!SERVICE_CODES.includes(String(req.params.code))) return res.status(404).json({ success: false, message: "Service inconnu." });
+    if (req.params.code === "remorquage" && req.body?.enabled === true) throw new AssistanceError(409, "Le remorquage est exclu des prestations DiagAssist.", "TOWING_DISABLED");
     await core!.pool.query("UPDATE assistance_services SET enabled=COALESCE($2,enabled), label=COALESCE($3,label) WHERE code=$1", [req.params.code, typeof req.body?.enabled === "boolean" ? req.body.enabled : null, req.body?.label ? clean(req.body.label, 80) : null]);
     res.json({ success: true });
   }));
