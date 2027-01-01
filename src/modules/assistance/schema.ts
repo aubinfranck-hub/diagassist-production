@@ -249,6 +249,12 @@ ALTER TABLE assistance_payments ADD COLUMN IF NOT EXISTS payout_at BIGINT;
 ALTER TABLE assistance_payments ADD COLUMN IF NOT EXISTS payout_by TEXT;
 CREATE INDEX IF NOT EXISTS idx_assistance_payments_pro ON assistance_payments (pro_phone, status);
 -- Offres de prix des mécaniciens (statut d'offre 'offre_faite' = offre envoyée, en attente du choix du client).
+ALTER TABLE assistance_requests ADD COLUMN IF NOT EXISTS deposit_offer_id BIGINT;
+ALTER TABLE assistance_payments ADD COLUMN IF NOT EXISTS deposit_offer_id BIGINT;
+ALTER TABLE assistance_requests ADD COLUMN IF NOT EXISTS deposit_amount INTEGER NOT NULL DEFAULT 0 CHECK (deposit_amount>=0);
+ALTER TABLE assistance_requests ADD COLUMN IF NOT EXISTS deposit_status TEXT NOT NULL DEFAULT 'aucun' CHECK (deposit_status IN ('aucun','en_attente','paye','echoue'));
+ALTER TABLE assistance_payments ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'balance' CHECK (purpose IN ('deposit','balance'));
+ALTER TABLE assistance_offers ADD COLUMN IF NOT EXISTS bid_deposit INTEGER;
 ALTER TABLE assistance_offers ADD COLUMN IF NOT EXISTS bid_amount INTEGER;
 ALTER TABLE assistance_offers ADD COLUMN IF NOT EXISTS bid_eta_min INTEGER;
 ALTER TABLE assistance_offers ADD COLUMN IF NOT EXISTS bid_at BIGINT;

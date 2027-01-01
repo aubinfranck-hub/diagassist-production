@@ -154,7 +154,7 @@ export default function ClientAssistance({
   // ----- Accueil : carte plein écran + panneau du bas -----
   const anyAvailable = canPrepareRequest(status, online);
   const active = requests?.find(isActive);
-  const toPay = (requests || []).find((r) => r.status === "terminee" && Number(r.amountAgreed) > 0 && r.paymentStatus !== "paye");
+  const toPay = (requests || []).find((r) => (r.status === "terminee" && Number(r.amountAgreed) > 0 && r.paymentStatus !== "paye") || (r.status === "affectee" && Number(r.depositAmount) > 0 && r.depositStatus !== "paye"));
   const past = (requests || []).filter((r) => r !== active);
 
   return (
@@ -215,7 +215,7 @@ export default function ClientAssistance({
         {toPay && (
           <button onClick={() => setView({ name: "track", id: toPay.id })} className="w-full text-left rounded-2xl border-2 border-amber-500/50 px-4 py-3 cursor-pointer">
             <div className="text-xs font-black uppercase tracking-wider text-amber-400">Paiement à faire</div>
-            <div className="text-base font-black text-white mt-0.5">{formatXOF(toPay.amountAgreed)} · {toPay.serviceLabel || "Intervention"}</div>
+            <div className="text-base font-black text-white mt-0.5">{formatXOF(toPay.status === "affectee" ? toPay.depositAmount : toPay.balanceAmount ?? toPay.amountAgreed)} · {toPay.serviceLabel || "Intervention"}</div>
             <div className="text-xs text-slate-400">{paymentShort(toPay)} · Touchez pour payer</div>
           </button>
         )}
