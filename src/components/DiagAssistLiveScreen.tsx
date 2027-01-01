@@ -759,6 +759,7 @@ export default function DiagAssistLiveScreen({
     }
     if (!requestedRef.current) reconnectAttemptsRef.current = 0;
     requestedRef.current = true;
+    setIsLiveActive(false); // published state reflects the upstream confirmation, not a request.
     readyRef.current = false;
     providerEpochRef.current++;
     providerRef.current = null;
