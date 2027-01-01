@@ -718,7 +718,7 @@ export function createAssistanceCore(deps: CoreDeps) {
 
   // Choix du client — ATOMIQUE : verrou de la demande, offre encore valide, mécanicien toujours éligible. L'index unique
   // d'affectation active reste la garantie ultime. Le prix de l'offre retenue devient le montant convenu.
-  async function selectBid(requestId: string, offerId: number, clientPhone: string) {
+  async function selectBid(requestId: string, offerId: number, clientPhone: string, expected?: { amount?: unknown; deposit?: unknown }) {
     let proPhone = "", amount = 0, atelier = false, others: string[] = [], failure: AssistanceError | null = null;
     await tx(async (c) => {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
@@ -740,6 +740,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       proPhone = o.pro_phone; amount = Number(o.bid_amount); atelier = r.mode === "atelier";
       const deposit = atelier ? 0 : Number(o.bid_deposit);
       if (!atelier && (!Number.isInteger(deposit) || deposit < Math.ceil(amount/3) || deposit > amount)) throw new AssistanceError(409, "Cette offre doit être actualisée avec un acompte de déplacement.", "DEPOSIT_INVALID");
+      if (expected && (expected.amount !== undefined || expected.deposit !== undefined) && (Number(expected.amount) !== amount || Number(expected.deposit || 0) !== deposit)) throw new AssistanceError(409, "L’offre a changé. Vérifiez le prix et l’acompte actualisés avant de choisir.", "BID_CHANGED");
       const rest = await c.query(`SELECT pro_phone FROM assistance_offers WHERE request_id=$1 AND id<>$2 AND status IN ('envoyee','offre_faite')`, [requestId, offerId]);
       others = rest.rows.map((x) => x.pro_phone);
       await c.query(`UPDATE assistance_offers SET status='acceptee', responded_at=$2 WHERE id=$1`, [offerId, now]);
@@ -1455,7 +1456,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       pool.query(`SELECT id, version, kind, lines, total, currency, status, note, created_at, decided_at FROM assistance_quotes WHERE request_id=$1 ORDER BY version`, [id]),
       pool.query(`SELECT id, kind, mime, size FROM assistance_media WHERE request_id=$1 ORDER BY created_at`, [id]),
       listMessages(id),
-      pool.query(`SELECT * FROM assistance_payments WHERE request_id=$1 AND pro_phone=$2 ORDER BY created_at DESC LIMIT 1`, [id, phone]),
+      pool.query(`SELECT * FROM assistance_payments WHERE request_id=$1 AND pro_phone=$2 ORDER BY (purpose='balance') DESC, created_at DESC LIMIT 1`, [id, phone]),
       pool.query(`SELECT distance_km FROM assistance_offers WHERE request_id=$1 AND pro_phone=$2 AND status='acceptee' ORDER BY id DESC LIMIT 1`, [id, phone]),
     ]);
     const atelier = r.mode === "atelier";

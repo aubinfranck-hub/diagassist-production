@@ -104,7 +104,7 @@ export default function ClientTracking({
   const selectBid = async (b: Bid) => {
     setBidBusy(b.id); setBidError(""); setNotice("");
     try {
-      await api(`/requests/${requestId}/bids/${encodeURIComponent(b.id)}/select`, { body: {} });
+      await api(`/requests/${requestId}/bids/${encodeURIComponent(b.id)}/select`, { body: { amount:b.amount, deposit:b.deposit || 0 } });
       await load();
     } catch (e) {
       setBidError(bidErrorMessage(e));
@@ -616,6 +616,7 @@ function ClaimForm({ onSend, busy }: { onSend: (kind: string, message: string) =
         <option value="retard">Un retard ou une absence</option>
         <option value="comportement">Le comportement du professionnel</option>
         <option value="paiement">Un désaccord sur le montant convenu</option>
+        <option value="annulation_acompte">Annulation après acompte / remboursement</option>
         <option value="autre">Autre chose</option>
       </select>
       <textarea value={message} onChange={(e) => setMessage(e.target.value)} rows={3} maxLength={1000} placeholder="Expliquez ce qui s'est passé" className={inputCls} />

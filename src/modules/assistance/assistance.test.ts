@@ -220,6 +220,7 @@ async function main() {
   assert.equal(r.status, 409); assert.equal(r.body.code, "BID_EXPIRED");
   assert.equal((await api(T.pro2, "POST", bidUrl(offerOf(PRO2)), { amount: 20000, deposit: 6667 })).status, 409); // plus de révision d'une offre expirée
   await pool.query("UPDATE assistance_offers SET bid_expires_at=$2 WHERE id=$1", [offerOf(PRO2), Date.now() + 300000]);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`,{amount:30000,deposit:10000})).body.code,"BID_CHANGED");
   assert.equal((await api(T.client2, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`)).status, 404);
   assert.equal((await api(T.out, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`)).status, 404);
   assert.equal((await api(T.pro1, "POST", `/api/assistance/requests/${reqId}/bids/${offerOf(PRO1)}/select`)).status, 404);
@@ -380,7 +381,7 @@ async function main() {
   assert.equal((await api(T.client, "POST", `/api/assistance/requests/${reqId}/pay`, { method: "wave" })).status, 409);
   earn = (await api(winTok, "GET", "/api/assistance/pro/earnings")).body;
   assert.equal(earn.paid, proNet); assert.equal(earn.toReceive, proNet); assert.equal(earn.received, 0); assert.equal(earn.commissionPct, 10);
-  assert.equal(earn.payments[0].commissionAmount, balanceCommission);
+  assert.equal(earn.payments.find((p:any)=>p.reference===ref1).commissionAmount, balanceCommission);
   assert.equal((await api(winTok, "GET", `/api/assistance/pro/missions/${reqId}`)).body.payment.payoutStatus, "a_reverser");
   assert.equal((await api(T.client, "GET", "/api/assistance/pro/earnings")).status, 403);
   dash = (await api(T.admin, "GET", "/api/admin/assistance/dashboard")).body.dashboard.payments;

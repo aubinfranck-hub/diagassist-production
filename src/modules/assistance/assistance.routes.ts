@@ -146,7 +146,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
   }));
   // Le client valide l'offre de son choix (atomique) : le mécanicien est affecté, les autres offres sont annulées.
   app.post("/api/assistance/requests/:id/bids/:offerId/select", ...auth, writeLimiter, wrap(async (req, res) => {
-    await core!.selectBid(String(req.params.id), Number(req.params.offerId), phoneOf(req));
+    await core!.selectBid(String(req.params.id), Number(req.params.offerId), phoneOf(req), req.body || {});
     res.json({ success: true, ...(await core!.clientDetail(String(req.params.id), phoneOf(req))) });
   }));
   app.post("/api/assistance/requests/:id/retry", ...auth, writeLimiter, wrap(async (req, res) => {
@@ -382,7 +382,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
       q("SELECT id, at, actor, actor_role, type, from_status, to_status, reason, meta FROM assistance_events WHERE request_id=$1 ORDER BY at, id"),
       q("SELECT id, pro_phone, status, distance_km, sent_at, expires_at, responded_at, bid_amount AS amount, bid_eta_min AS \"etaMinutes\" FROM assistance_offers WHERE request_id=$1 ORDER BY id"),
       q("SELECT id, version, kind, lines, total, status, note, created_by, created_at, decided_at, decided_by FROM assistance_quotes WHERE request_id=$1 ORDER BY version"),
-      q("SELECT reference, method, provider, amount, commission_pct, commission_amount, pro_amount, status, payout_status, payout_at, payout_by, confirmed_by, created_at, updated_at FROM assistance_payments WHERE request_id=$1 ORDER BY created_at"),
+      q("SELECT reference, method, provider, purpose, amount, commission_pct, commission_amount, pro_amount, status, payout_status, payout_at, payout_by, confirmed_by, created_at, updated_at FROM assistance_payments WHERE request_id=$1 ORDER BY created_at"),
       q("SELECT id, kind, mime, size FROM assistance_media WHERE request_id=$1 ORDER BY created_at"),
       q("SELECT id, kind, message, status, admin_note, created_at FROM assistance_claims WHERE request_id=$1 ORDER BY id"),
       q("SELECT rating, comment FROM assistance_reviews WHERE request_id=$1"),
@@ -545,7 +545,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
 
   // Paiements (Jèko), commissions, reversements
   app.get(A("/payments"), ...adm, wrap(async (_req, res) => {
-    const r = await core!.pool.query(`SELECT p.reference, p.request_id, p.payer_phone, p.pro_phone, pr.display_name AS pro_name, p.method, p.provider, p.amount, p.commission_pct, p.commission_amount, p.pro_amount, p.status, p.payout_status, p.payout_at, p.payout_by, p.confirmed_by, p.provider_ref, p.created_at, p.updated_at
+    const r = await core!.pool.query(`SELECT p.reference, p.request_id, p.payer_phone, p.pro_phone, pr.display_name AS pro_name, p.method, p.provider, p.purpose, p.amount, p.commission_pct, p.commission_amount, p.pro_amount, p.status, p.payout_status, p.payout_at, p.payout_by, p.confirmed_by, p.provider_ref, p.created_at, p.updated_at
       FROM assistance_payments p LEFT JOIN assistance_pros pr ON pr.phone=p.pro_phone ORDER BY p.created_at DESC LIMIT 300`);
     res.json({ success: true, payments: r.rows.map((p) => ({ ...p, payout_at: p.payout_at ? Number(p.payout_at) : null, created_at: Number(p.created_at), updated_at: Number(p.updated_at) })) });
   }));

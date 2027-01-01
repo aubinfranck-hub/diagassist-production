@@ -37,6 +37,7 @@ export default function AdminPayments() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-[11px] text-slate-400">{p.reference}</span>
                 <Badge status={p.status} />
+                <span className="text-xs font-bold text-slate-300">{p.purpose === "deposit" ? "Acompte déplacement" : "Solde"}</span>
                 {p.status === "paye" && p.payout_status && <Badge status={p.payout_status} />}
                 {p.status === "paye" && !p.payout_status && <span className="text-amber-300 text-xs font-bold">Encaissement à vérifier (doublon possible)</span>}
                 <span className="text-[11px] text-slate-400 ml-auto">{fmtDate(p.created_at)}</span>
