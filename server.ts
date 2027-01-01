@@ -1,3 +1,4 @@
+import { assertRecetteEnvironment, registerRecetteGuard } from "./src/modules/security/recetteGuard";
 import express from "express";
 import { createServer as createHttpServer } from "node:http";
 import path from "path";
@@ -62,6 +63,7 @@ function hpWebNavViaClient(clientWs: any, action: string, args: Record<string, u
 
 
 dotenv.config();
+const recetteMode = assertRecetteEnvironment(process.env);
 
 // A temporary server-side storage for active OTPs (expires in 10 minutes)
 const otpStorage = new Map<string, { code: string; expiresAt: number }>();
@@ -226,7 +228,7 @@ async function createSession(phone: string): Promise<string> {
 // ailleurs dans le code (aucun autre changement nécessaire), mais chaque écriture est aussi
 // répercutée dans la base pour survivre aux redémarrages.
 const dbPool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.NODE_ENV === "test" ? false : { rejectUnauthorized: false }, connectionTimeoutMillis: 2000, query_timeout: 15000 })
+  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.NODE_ENV === "test" || recetteMode ? false : { rejectUnauthorized: false }, connectionTimeoutMillis: 2000, query_timeout: 15000 })
   : null;
 
 const usageStore = new UsageStore(dbPool ? (sql, params) => dbPool.query(sql, params) : undefined);
@@ -2312,6 +2314,7 @@ async function startServer() {
   // l'IP réelle du client, ce qui casse la protection anti brute-force sur les routes d'authentification.
   // "1" = fait confiance au premier proxy en amont (configuration standard derrière Render/Nginx).
   app.set("trust proxy", 1);
+  if (recetteMode) registerRecetteGuard(app, process.env.RECETTE_ACCESS_PASSWORD!);
 
   // Sécurité HTTP standard (headers)
   app.use(helmet({
@@ -5859,7 +5862,7 @@ Directives pour ce tour :
   // Paiement manuel de secours (panne Jèko) : Wave sur le lien marchand, puis validation par l'admin.
   // Couvre les abonnements et les packs de diagnostics. Allumé/éteint depuis l'admin.
   const PLAN_LABELS: Record<string, string> = { payg_active: "Forfait Jour", owner_week: "Pass Semaine", lite: "Abonnement Lite", premium: "Abonnement Premium" };
-  await registerManualPayments(app, {
+  if (!recetteMode) await registerManualPayments(app, {
     dbQuery: dbPool ? (sql: string, params?: any[]) => dbPool!.query(sql, params) : undefined,
     requireAuth, requireAdminAuth,
     wavePayLink: process.env.WAVE_PAY_LINK || DEFAULT_WAVE_PAY_LINK,
@@ -5977,6 +5980,7 @@ Directives pour ce tour :
   });
 
   server.on("upgrade", (request, socket, head) => {
+    if (recetteMode) { socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"); return; }
     void (async () => {
       const { pathname, searchParams } = new URL(request.url || "", `http://${request.headers.host}`);
       if (pathname !== "/api/live-ws") return;

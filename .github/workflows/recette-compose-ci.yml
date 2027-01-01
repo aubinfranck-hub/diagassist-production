@@ -1,0 +1,37 @@
+name: Recette Coolify isolée
+on:
+  pull_request:
+    paths:
+      - Dockerfile.recette
+      - compose.recette.yml
+      - .dockerignore
+      - src/modules/security/recetteGuard.ts
+      - scripts/recette-smoke.mjs
+      - server.ts
+      - .github/workflows/recette-compose-ci.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Secrets éphémères et validation Compose
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          printf 'SERVICE_URL_DIAGASSIST_RECETTE_3000=https://diagassist-recette.example.test\n' > .env
+          for key in DB ACCESS ADMIN SEED; do printf 'SERVICE_PASSWORD_RECETTE_%s=%s\n' "$key" "$(openssl rand -hex 24)" >> .env; done
+          docker compose -f compose.recette.yml config --quiet
+      - name: Construire et démarrer les deux services
+        run: docker compose -f compose.recette.yml up -d --build --wait --wait-timeout 180
+      - name: Recette HTTP sans paiement ni fournisseur
+        run: docker compose -f compose.recette.yml exec -T diagassist-recette node scripts/recette-smoke.mjs
+      - name: Arrêt et nettoyage des données fictives
+        if: always()
+        run: |
+          docker compose -f compose.recette.yml down -v --remove-orphans
+          rm -f .env
