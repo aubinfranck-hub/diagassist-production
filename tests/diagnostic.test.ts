@@ -5,7 +5,7 @@ import express from 'express';
 import { once } from 'node:events';
 import { Pool } from 'pg';
 import { DiagnosticService, OFFERS, resolveAction, slotTimes } from '../src/modules/diagnostic/core';
-import { registerDiagnostic, makeDiagnosticPdf } from '../src/modules/diagnostic/routes';
+import { registerDiagnostic, makeDiagnosticPdf, cleanPdfText } from '../src/modules/diagnostic/routes';
 import { registerJekoPayments } from '../src/modules/payments/jeko.routes';
 import { catchAsyncRoutes } from '../src/modules/security/runtime';
 
@@ -107,4 +107,10 @@ test('diagnostic PostgreSQL: booking race, verified deposit, balance, report acc
     assert.equal((await request(`/admin/bookings/${late.id}/resolve`,{action:'refunded'},'admin')).status,200);
     assert.equal((await svc.booking(late.id)).state,'cancelled');
   } finally {globalThis.fetch=nativeFetch;server.closeAllConnections();server.close();await pool.end();await root.end();}
+});
+
+test('PDF text keeps French apostrophes and quotes, strips only unsupported characters', () => {
+  assert.equal(cleanPdfText('Voyant d’huile “urgent” – contrôle l’alternateur'), 'Voyant d’huile “urgent” – contrôle l’alternateur');
+  assert.equal(cleanPdfText('œuvre 5 € 😀').trim(), 'oeuvre 5 EUR');
+  assert.equal(cleanPdfText(undefined), '');
 });
