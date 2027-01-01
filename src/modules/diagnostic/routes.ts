@@ -15,12 +15,24 @@ async function provider(path: string, body?: any) {
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
 }
+// Allow only known public hosts for browser-origin routing, never a caller-supplied arbitrary URL.
+export function diagnosticReturnUrl(origin: string | undefined, booking: string, payment: string) {
+  const known = new Set(['https://diagassist.app', 'https://www.diagassist.app', 'https://diagnostic.diagassist.app']);
+  const configured = process.env.DIAGNOSTIC_PUBLIC_URL;
+  let base = configured || 'https://diagassist.app/diagnostic/';
+  if (origin && known.has(origin)) base = origin + (origin === 'https://diagnostic.diagassist.app' ? '/' : '/diagnostic/');
+  const url = new URL(base);
+  if (url.protocol !== 'https:' || !known.has(url.origin)) throw new Error('Adresse publique Diagnostic invalide.');
+  url.searchParams.set('booking', booking); url.searchParams.set('payment', payment);
+  return url.href;
+}
+
 export async function makeDiagnosticPdf(b: any, kind: 'diagnostic' | 'entretien' | 'receipt', payments: any[] = []): Promise<Buffer> {
   const doc = new PDFDocument({ size: 'A4', margin: 48, info: { Title: `DiagAssist - ${kind} - ${b.reference}` } });
   const chunks: Buffer[] = [];
   const result = new Promise<Buffer>((resolve, reject) => { doc.on('data', c => chunks.push(c)); doc.on('end', () => resolve(Buffer.concat(chunks))); doc.on('error', reject); });
   // Standard PDF Helvetica covers French; strip unsupported emoji from user-entered text.
-  const clean = (v: any) => String(v ?? '').replace(/[^\x09\x0A\x0D\x20-\xFF]/g, ' ');
+  const clean = (v: any) => String(v ?? '').replace(/[’‘]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/œ/g, 'oe').replace(/Œ/g, 'OE').replace(/[^\x09\x0A\x0D\x20-\xFF]/g, ' ');
   doc.fillColor('#df2635').fontSize(25).text('DiagAssist');
   doc.fillColor('#17202d').fontSize(18).text(kind === 'receipt' ? 'Reçu de paiement' : kind === 'entretien' ? 'Rapport d’entretien' : 'Rapport de diagnostic');
   doc.moveDown().fontSize(10).text(`Référence : ${b.reference}`);
@@ -86,19 +98,20 @@ export async function registerDiagnostic(app: Express, deps: { pool: Pool | null
     if (!ready()) fail(503, 'Paiement indisponible.');
     const method = String(req.body.method || ''); if (!METHODS.includes(method)) fail(400, 'Choisissez un moyen de paiement.');
     if (!['deposit','full'].includes(req.body.mode)) fail(400, 'Choisissez acompte ou totalité.');
+    const returnOrigin = req.get('origin');
+    diagnosticReturnUrl(returnOrigin, '', ''); // Validate before opening a payment.
     const p = await svc.paymentStart(req.params.id, req.session.phone, req.body.mode);
     if (p.existing) {
       if (p.redirect_url && p.status === 'pending') return res.json({ success: true, reference: p.reference, redirectUrl: p.redirect_url });
       fail(409, 'Un paiement est en cours de vérification. Actualisez son statut avant de recommencer.');
     }
-    const origin = (process.env.DIAGNOSTIC_PUBLIC_URL || 'https://www.diagassist.app/diagnostic').replace(/\/$/, '');
-    const returnUrl = `${origin}?booking=${p.booking_id}&payment=${p.reference}`;
+    const returnUrl = diagnosticReturnUrl(returnOrigin, p.booking_id, p.reference);
     try {
       const response = await provider('', { storeId: process.env.JEKO_STORE_ID, amountCents: p.amount * 100, currency: 'XOF', reference: p.reference,
         paymentDetails: { type: 'redirect', data: { paymentMethod: method, successUrl: returnUrl, errorUrl: returnUrl } } });
       if (!response.ok) {
         // A definitive 4xx refusal may be retried; uncertain 5xx/network outcomes require reconciliation.
-        await svc.pool.query('UPDATE diagnostic_payments SET status=$2 WHERE reference=$1 AND status=\'creating\'', [p.reference, response.status < 500 ? 'failed' : 'unknown']);
+        await svc.pool.query('UPDATE diagnostic_payments SET status=$2 WHERE reference=$1 AND status=\'creating\'', [p.reference, [400,401,403,404,422].includes(response.status) ? 'failed' : 'unknown']);
         fail(502, 'Le prestataire de paiement n’a pas pu ouvrir la demande. Vérifiez son statut avant de réessayer.');
       }
       const data: any = await response.json();
@@ -124,7 +137,6 @@ export async function registerDiagnostic(app: Express, deps: { pool: Pool | null
   }
   app.post(base + '/bookings/:id/reconcile', deps.requireAuth, async (req: any, res) => {
     await svc.clientBooking(req.params.id, req.session.phone);
-    await svc.tx(q => svc.abandonStalePayments(q, req.params.id));
     const pending = (await svc.pool.query("SELECT reference FROM diagnostic_payments WHERE booking_id=$1 AND status<>'success' ORDER BY created_at DESC LIMIT 5", [req.params.id])).rows;
     for (const p of pending) await reconcile(p.reference);
     res.json({ success: true });
@@ -229,6 +241,28 @@ export async function registerDiagnostic(app: Express, deps: { pool: Pool | null
     });
     res.json({ success: true });
   });
+  // Repair a lost creation response only with a provider UUID verified against the original request.
+  app.post(base + '/admin/bookings/:id/recover-payment', deps.requireAdminAuth, async (req, res) => {
+    if (!ready()) fail(503, 'Paiement indisponible.');
+    const reference = text(req.body.reference, 80), providerId = text(req.body.providerId, 80);
+    if (!UUID.test(providerId)) fail(400, 'Identifiant Jèko invalide.');
+    const p = (await svc.pool.query('SELECT * FROM diagnostic_payments WHERE reference=$1 AND booking_id=$2', [reference, req.params.id])).rows[0];
+    if (!p) fail(404, 'Paiement introuvable.');
+    if (p.provider_id && p.provider_id !== providerId) fail(409, 'Identifiant déjà associé à un autre paiement.');
+    const response = await provider('/' + encodeURIComponent(providerId));
+    if (!response.ok) fail(502, 'Le paiement n’a pas pu être vérifié auprès de Jèko.');
+    const data: any = await response.json();
+    if (data.id !== providerId || data.reference !== p.reference || data.storeId !== process.env.JEKO_STORE_ID ||
+        Number(data.transaction?.amount?.amount) !== p.amount * 100 || data.transaction?.amount?.currency !== 'XOF') fail(409, 'Le paiement ne correspond pas à la demande initiale.');
+    const linked = await svc.pool.query('UPDATE diagnostic_payments SET provider_id=$2 WHERE reference=$1 AND (provider_id IS NULL OR provider_id=$2) RETURNING reference', [reference, providerId]);
+    if (!linked.rowCount) fail(409, 'Identifiant déjà associé à un autre paiement.');
+    const state = String(data.status).toLowerCase();
+    if (['success','completed'].includes(state)) await svc.settle(reference, true);
+    else if (['failed','error','cancelled','canceled'].includes(state)) await svc.settle(reference, false);
+    await svc.tx(q => svc.event(q, p.booking_id, 'admin', 'payment_reconciled', { reference, providerId }));
+    res.json({ success: true });
+  });
+  app.get(base + '/admin/bookings/:id/payments', deps.requireAdminAuth, async (req, res) => { res.json({ success: true, payments: await paymentList(req.params.id) }); });
   app.get(base + '/admin/bookings/:id/events', deps.requireAdminAuth, async (req, res) => { res.json({ success: true, events: (await svc.pool.query('SELECT actor,action,detail,created_at FROM diagnostic_events WHERE booking_id=$1 ORDER BY id', [req.params.id])).rows }); });
   // Called only after the existing Jèko endpoint has verified the HMAC over the raw body.
   return {
