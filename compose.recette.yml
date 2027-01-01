@@ -1,0 +1,83 @@
+services:
+  diagassist-recette:
+    build:
+      context: .
+      dockerfile: Dockerfile.recette
+    restart: unless-stopped
+    init: true
+    environment:
+      NODE_ENV: production
+      DIAGASSIST_RECETTE: '1'
+      PORT: '3000'
+      SERVICE_URL_DIAGASSIST_RECETTE_3000: /
+      APP_URL: ${SERVICE_URL_DIAGASSIST_RECETTE_3000}
+      DATABASE_URL: postgresql://diagassist_recette:${SERVICE_PASSWORD_RECETTEDB}@postgres-recette:5432/diagassist_recette_202701
+      RECETTE_ACCESS_PASSWORD: ${SERVICE_PASSWORD_RECETTEACCESS}
+      ADMIN_SECRET: ${SERVICE_PASSWORD_RECETTEADMIN}
+      ADMIN_SEED_PHONE: '+2250000000123'
+      ADMIN_SEED_PASSWORD: ${SERVICE_PASSWORD_RECETTESEED}
+      GEMINI_API_KEY: ''
+      GEMINI_API_KEY_2: ''
+      DEEPSEEK_API_KEY: ''
+      QWEN_LIVE_ENABLED: '0'
+      QWEN_LIVE_API_KEY: ''
+      QWEN_LIVE_WORKSPACE_ID: ''
+      TABLET_QWEN_API_KEY: ''
+      ELEVENLABS_API_KEY: ''
+      GOOGLE_CLOUD_API_KEY: ''
+      JEKO_API_KEY: ''
+      JEKO_API_KEY_ID: ''
+      JEKO_STORE_ID: ''
+      JEKO_WEBHOOK_SECRET: ''
+      JEKO_WEBHOOK_SECRETS: ''
+      PAIEMENT_MANUEL: '0'
+      TWILIO_ACCOUNT_SID: ''
+      TWILIO_AUTH_TOKEN: ''
+      SMTP_USER: ''
+      SMTP_APP_PASSWORD: ''
+      DEV_MASTER_OTP: ''
+    depends_on:
+      postgres-recette:
+        condition: service_healthy
+    expose:
+      - '3000'
+    networks:
+      - default
+      - recette-db
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ['CMD','node','-e',"fetch('http://127.0.0.1:3000/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+  postgres-recette:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: diagassist_recette_202701
+      POSTGRES_USER: diagassist_recette
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_RECETTEDB}
+    networks:
+      - recette-db
+    volumes:
+      - diagassist-recette-202701-pgdata:/var/lib/postgresql/data
+    mem_limit: 512m
+    cpus: 0.75
+    pids_limit: 128
+    healthcheck:
+      test: ['CMD-SHELL','pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+networks:
+  recette-db:
+    internal: true
+volumes:
+  diagassist-recette-202701-pgdata:
