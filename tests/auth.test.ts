@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import net from "node:net";
+import WebSocket from "ws";
 
 test("account takeover regression, session revocation and API errors", async () => {
   const listener = net.createServer().listen(0, "127.0.0.1");
@@ -12,7 +13,10 @@ test("account takeover regression, session revocation and API errors", async () 
   const child = spawn(process.execPath, ["dist/server.cjs"], {
     env: { ...process.env, NODE_ENV: "test", PORT: String(port), DATABASE_URL: process.env.TEST_DATABASE_URL || "",
       ADMIN_SEED_PHONE: "+2250000000000", ADMIN_SEED_PASSWORD: "LocalTest_Only_123", ADMIN_SECRET: "local-test-admin-only",
-      TWILIO_ACCOUNT_SID: "", TWILIO_AUTH_TOKEN: "", SMTP_USER: "", SMTP_APP_PASSWORD: "", GEMINI_API_KEY: "", ELEVENLABS_API_KEY: "" },
+      TWILIO_ACCOUNT_SID: "", TWILIO_AUTH_TOKEN: "", SMTP_USER: "", SMTP_APP_PASSWORD: "", GEMINI_API_KEY: "", GEMINI_API_KEY_2: "", ELEVENLABS_API_KEY: "", DEEPSEEK_API_KEY: "",
+      JEKO_API_KEY: "", JEKO_API_KEY_ID: "", JEKO_STORE_ID: "", JEKO_WEBHOOK_SECRET: "", JEKO_WEBHOOK_SECRETS: "",
+      // Fake credentials: all attempts below are rejected before any provider connection.
+      QWEN_LIVE_ENABLED: "1", QWEN_LIVE_API_KEY: "fake-test-only", QWEN_LIVE_WORKSPACE_ID: "llm-testworkspace" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = ""; child.stdout.on("data", data => { logs += data; }); child.stderr.on("data", data => { logs += data; });
@@ -48,6 +52,50 @@ test("account takeover regression, session revocation and API errors", async () 
     assert.equal(login.status, 200);
     const token = login.body.sessionToken;
     assert.equal((await request("/api/user/status", undefined, token)).status, 200);
+    // Combined application smoke: all three services share this real HTTP server,
+    // but payment activation and private routes remain isolated. No payment credentials.
+    assert.equal((await request("/api/assistance/status")).status, 401);
+    const assistance = await request("/api/assistance/status", undefined, token);
+    assert.equal(assistance.status, 200);
+    assert.equal(assistance.body.paymentConfigured, false);
+    const scanConfig = await request("/api/diagnostic/config");
+    if (process.env.TEST_DATABASE_URL) {
+      assert.equal(scanConfig.status, 200);
+      assert.equal(scanConfig.body.paymentsReady, false);
+      assert.equal((await request("/api/diagnostic/bookings")).status, 401);
+      assert.equal((await request("/api/diagnostic/admin/setup", undefined, token)).status, 403);
+      assert.deepEqual((await request("/api/diagnostic/bookings", undefined, token)).body.bookings, []);
+    } else {
+      assert.equal(scanConfig.status, 503);
+    }
+    const unsignedPayment = await fetch(base + "/api/payments/jeko/webhook", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({reference:"dgas-test-only",status:"success"})
+    });
+    assert.equal(unsignedPayment.status, 503); // unconfigured provider, no simulated confirmation accepted
+
+    assert.equal((await request("/api/live/providers")).status, 401);
+    assert.deepEqual((await request("/api/live/providers", undefined, token)).body, { qwenPilot: false });
+    const admin = await request("/api/auth/login", { phoneNumber: "+2250000000000", password: "LocalTest_Only_123" });
+    assert.equal(admin.status, 200);
+    assert.deepEqual((await request("/api/live/providers", undefined, admin.body.sessionToken)).body, { qwenPilot: true });
+    const denyQwen = async (sessionToken: string, consent: boolean) => {
+      const ws = new WebSocket(base.replace("http:", "ws:") + "/api/live-ws", [`auth.${sessionToken}`]);
+      await once(ws, "open");
+      const response = once(ws, "message");
+      const closed = once(ws, "close");
+      ws.send(JSON.stringify({ type: "start", voiceMode: "auto", qwenConsent: consent }));
+      const [data] = await response;
+      assert.equal(JSON.parse(data.toString()).type, "error");
+      const [code] = await closed;
+      assert.equal(code, 4001);
+    };
+    assert.equal((await request("/api/chat", {message:"Test local"})).status, 401);
+    assert.equal((await request("/api/chat", {message:""}, token)).status, 400);
+    assert.equal((await request("/api/chat", {message:"Test local", history:Array(31).fill({})}, token)).status, 400);
+    await denyQwen(token, true); // Standard account cannot bypass the pilot gate.
+    await denyQwen(admin.body.sessionToken, false); // No consent, no provider call.
+
     assert.equal((await request("/api/auth/logout", {}, token)).status, 200);
     assert.equal((await request("/api/user/status", undefined, token)).status, 401);
     const second = await request("/api/auth/login", { phoneNumber: phone, password: "Original_Only_123" });

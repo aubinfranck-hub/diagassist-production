@@ -58,6 +58,7 @@ function BidCard({
           <div className="text-xs font-bold text-slate-400">F CFA</div>
         </div>
       </div>
+      {!atelier && <p className="text-sm font-bold text-amber-300">Acompte avant départ : {Math.round(bid.deposit || 0).toLocaleString("fr-FR")} F CFA</p>}
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-slate-300">
         <span className="inline-flex items-center gap-1.5"><Clock className="w-4 h-4 text-emerald-400" />
           {atelier ? "Trajet ~" : "Arrive dans ~"}{Math.max(1, Math.round(bid.etaMinutes))} min <span className="text-xs text-slate-500">(approx.)</span></span>
@@ -129,6 +130,7 @@ export default function BidList({
               {conf.pro.displayName || "Ce mécanicien"}{conf.pro.garageName ? ` · ${conf.pro.garageName}` : ""}.{" "}
               {atelier ? "Votre visite sera confirmée avec ce garage." : "Les autres offres seront annulées."}
             </p>
+            {!atelier && <p className="text-sm font-bold text-amber-300">Acompte : {Math.round(conf.deposit || 0).toLocaleString("fr-FR")} F CFA avant le départ, déduit du solde. Si vous annulez après paiement, contactez DiagAssist pour le règlement du déplacement ou un remboursement.</p>}
             <p className="text-sm text-amber-300">Vous acceptez le montant affiché. Vérifiez ce qu’il couvre ; les travaux supplémentaires devront faire l’objet d’un devis à valider.</p>
             <div className="grid grid-cols-2 gap-3">
               <button className={`${btnSecondary} !px-3`} disabled={!!busyId} onClick={() => setConfirm(null)}>Retour</button>

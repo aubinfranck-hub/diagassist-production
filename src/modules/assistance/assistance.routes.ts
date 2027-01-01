@@ -146,7 +146,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
   }));
   // Le client valide l'offre de son choix (atomique) : le mécanicien est affecté, les autres offres sont annulées.
   app.post("/api/assistance/requests/:id/bids/:offerId/select", ...auth, writeLimiter, wrap(async (req, res) => {
-    await core!.selectBid(String(req.params.id), Number(req.params.offerId), phoneOf(req));
+    await core!.selectBid(String(req.params.id), Number(req.params.offerId), phoneOf(req), req.body || {});
     res.json({ success: true, ...(await core!.clientDetail(String(req.params.id), phoneOf(req))) });
   }));
   app.post("/api/assistance/requests/:id/retry", ...auth, writeLimiter, wrap(async (req, res) => {
@@ -382,7 +382,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
       q("SELECT id, at, actor, actor_role, type, from_status, to_status, reason, meta FROM assistance_events WHERE request_id=$1 ORDER BY at, id"),
       q("SELECT id, pro_phone, status, distance_km, sent_at, expires_at, responded_at, bid_amount AS amount, bid_eta_min AS \"etaMinutes\" FROM assistance_offers WHERE request_id=$1 ORDER BY id"),
       q("SELECT id, version, kind, lines, total, status, note, created_by, created_at, decided_at, decided_by FROM assistance_quotes WHERE request_id=$1 ORDER BY version"),
-      q("SELECT reference, method, provider, amount, commission_pct, commission_amount, pro_amount, status, payout_status, payout_at, payout_by, confirmed_by, created_at, updated_at FROM assistance_payments WHERE request_id=$1 ORDER BY created_at"),
+      q("SELECT reference, method, provider, purpose, amount, commission_pct, commission_amount, pro_amount, status, payout_status, payout_at, payout_by, confirmed_by, created_at, updated_at FROM assistance_payments WHERE request_id=$1 ORDER BY created_at"),
       q("SELECT id, kind, mime, size FROM assistance_media WHERE request_id=$1 ORDER BY created_at"),
       q("SELECT id, kind, message, status, admin_note, created_at FROM assistance_claims WHERE request_id=$1 ORDER BY id"),
       q("SELECT rating, comment FROM assistance_reviews WHERE request_id=$1"),
@@ -532,10 +532,11 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
   }));
   app.get(A("/services"), ...adm, wrap(async (_req, res) => {
     const [s, status] = await Promise.all([core!.pool.query("SELECT code, label, description, enabled FROM assistance_services ORDER BY sort, code"), core!.servicesStatus()]);
-    res.json({ success: true, services: s.rows.map((x) => ({ ...x, proCount: status.find((y) => y.code === x.code)?.proCount ?? 0 })) });
+    res.json({ success: true, services: s.rows.map((x) => ({ ...x, enabled: x.code !== "remorquage" && x.enabled, proCount: status.find((y) => y.code === x.code)?.proCount ?? 0 })) });
   }));
   app.patch(A("/services/:code"), ...adm, writeLimiter, wrap(async (req, res) => {
     if (!SERVICE_CODES.includes(String(req.params.code))) return res.status(404).json({ success: false, message: "Service inconnu." });
+    if (req.params.code === "remorquage" && req.body?.enabled === true) throw new AssistanceError(409, "Le remorquage est exclu des prestations DiagAssist.", "TOWING_DISABLED");
     await core!.pool.query("UPDATE assistance_services SET enabled=COALESCE($2,enabled), label=COALESCE($3,label) WHERE code=$1", [req.params.code, typeof req.body?.enabled === "boolean" ? req.body.enabled : null, req.body?.label ? clean(req.body.label, 80) : null]);
     res.json({ success: true });
   }));
@@ -544,7 +545,7 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
 
   // Paiements (Jèko), commissions, reversements
   app.get(A("/payments"), ...adm, wrap(async (_req, res) => {
-    const r = await core!.pool.query(`SELECT p.reference, p.request_id, p.payer_phone, p.pro_phone, pr.display_name AS pro_name, p.method, p.provider, p.amount, p.commission_pct, p.commission_amount, p.pro_amount, p.status, p.payout_status, p.payout_at, p.payout_by, p.confirmed_by, p.created_at, p.updated_at
+    const r = await core!.pool.query(`SELECT p.reference, p.request_id, p.payer_phone, p.pro_phone, pr.display_name AS pro_name, p.method, p.provider, p.purpose, p.amount, p.commission_pct, p.commission_amount, p.pro_amount, p.status, p.payout_status, p.payout_at, p.payout_by, p.confirmed_by, p.provider_ref, p.created_at, p.updated_at
       FROM assistance_payments p LEFT JOIN assistance_pros pr ON pr.phone=p.pro_phone ORDER BY p.created_at DESC LIMIT 300`);
     res.json({ success: true, payments: r.rows.map((p) => ({ ...p, payout_at: p.payout_at ? Number(p.payout_at) : null, created_at: Number(p.created_at), updated_at: Number(p.updated_at) })) });
   }));
@@ -553,8 +554,10 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
     res.json({ success: true });
   }));
   app.post(A("/payments/:reference/reconcile"), ...adm, writeLimiter, wrap(async (req, res) => {
-    await core!.reconcilePayment(String(req.params.reference));
-    res.json({ success: true });
+    const providerId = typeof req.body?.providerId === "string" ? req.body.providerId.trim() : undefined;
+    if (providerId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(providerId)) return res.status(400).json({ success: false, message: "Saisissez l’identifiant UUID Jèko de cette demande." });
+    const result = await core!.reconcilePayment(String(req.params.reference), providerId, adminActor(req));
+    res.json({ success: true, ...result });
   }));
 
   // Mise en avant payante : formules et réglages, liste des achats / offerts, offrir ou retirer.
@@ -579,6 +582,8 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
     res.json({ success: true, claims: r.rows.map((c) => ({ ...c, created_at: Number(c.created_at), resolved_at: c.resolved_at ? Number(c.resolved_at) : null })) });
   }));
   app.post(A("/claims/:id/resolve"), ...adm, writeLimiter, wrap(async (req, res) => {
+    const claim = (await core!.pool.query("SELECT kind FROM assistance_claims WHERE id=$1",[Number(req.params.id)])).rows[0];
+    if (claim?.kind === "annulation_acompte" && clean(req.body?.note,500).length < 10) throw new AssistanceError(400,"Indiquez la résolution convenue avec le client et le garage. Aucun remboursement n’est exécuté ici.");
     const r = await core!.pool.query("UPDATE assistance_claims SET status='resolue', admin_note=$2, resolved_at=$3 WHERE id=$1 RETURNING id", [Number(req.params.id), clean(req.body?.note, 500) || null, Date.now()]);
     if (!r.rowCount) return res.status(404).json({ success: false, message: "Réclamation introuvable." });
     res.json({ success: true });
@@ -605,3 +610,4 @@ export async function initAssistance(handle: ReturnType<typeof registerAssistanc
   handle.core.startWorker();
   console.log("[ASSISTANCE] Module prêt (schéma vérifié, affectation active).");
 }
+
