@@ -72,6 +72,17 @@ test('diagnostic PostgreSQL: booking race, verified deposit, balance, report acc
     await pool.query("INSERT INTO diagnostic_staff(phone,name) VALUES('tech','Test technician'),('other','Other technician')");
     const slot=crypto.randomUUID(),date=new Date();date.setUTCDate(date.getUTCDate()+2);date.setUTCHours(9,0,0,0);
     await pool.query("INSERT INTO diagnostic_slots VALUES($1,'tech','domicile',$2,$3,true)",[slot,date,new Date(+date+3600000)]);
+    // Real HTTP routes for admin availability; only test data and future time slots.
+    assert.equal((await request('/admin/setup',undefined,'client')).status,403);
+    const extraDate=new Date(+date+86400000);
+    const adminSlot={phone:'tech',kind:'centre',start:extraDate.toISOString(),end:new Date(+extraDate+3600000).toISOString()};
+    assert.equal((await request('/admin/slots',adminSlot,'client')).status,403);
+    assert.equal((await request('/admin/slots',adminSlot,'admin')).status,200);
+    assert.equal((await request('/admin/slots',adminSlot,'admin')).status,409);
+    const available=(await request(`/slots?kind=centre&date=${extraDate.toISOString().slice(0,10)}`).then(r=>r.json())).slots;
+    assert.equal(available.length,1);
+    assert.equal((await request(`/admin/slots/${available[0].id}/close`,{},'admin')).status,200);
+    assert.equal((await request(`/slots?kind=centre&date=${extraDate.toISOString().slice(0,10)}`).then(r=>r.json())).slots.length,0);
     const body={kind:'domicile',requestKey:crypto.randomUUID(),slotId:slot,name:'Test client',brand:'Toyota',model:'Corolla',year:2020,address:'Test address',symptoms:'Test warning light',acceptTerms:true,price:1,minimum:1};
     const race=await Promise.all([request('/bookings',body),request('/bookings',{...body,requestKey:crypto.randomUUID()},'second')]);
     assert.deepEqual(race.map(r=>r.status).sort(),[201,409]);
