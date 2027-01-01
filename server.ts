@@ -9,6 +9,7 @@ import nodemailer from "nodemailer";
 import { Pool } from "pg";
 import crypto from "crypto";
 import { WebSocketServer } from "ws";
+import { forwardGeminiPhoto, chatProviderFailure } from "./src/modules/live/diagnosticMedia";
 import { allowedVoiceMode, connectGeminiUntilClosed, qwenLiveConfig, QwenRealtimeSession, VoiceProviderSequence, type LiveVoiceProvider } from "./src/modules/live/qwenRealtime";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
@@ -3074,7 +3075,8 @@ Tes réponses sont lues directement à haute voix. Tu ne dois JAMAIS utiliser de
         }
       );
 
-      const responseText = response.text || "Je n'ai pas pu générer de réponse.";
+      const responseText = String(response.text || "").trim();
+      if (!responseText) return res.status(503).json({success: false, code: "AI_EMPTY", message: "Le moteur IA n’a pas produit de réponse. Réessayez."});
       const promptTokens = response.usageMetadata?.promptTokenCount || 0;
       const candidatesTokens = response.usageMetadata?.candidatesTokenCount || 0;
 
@@ -3096,10 +3098,8 @@ Tes réponses sont lues directement à haute voix. Tu ne dois JAMAIS utiliser de
       });
     } catch (error: any) {
       console.error("Error in follow-up chat:", error);
-      res.status(500).json({
-        success: false,
-        message: "Une erreur est survenue lors de la discussion avec l'IA. Veuillez réessayer dans un instant.",
-      });
+      const failure = chatProviderFailure(error);
+      res.status(failure.status).json({success: false, code: failure.code, message: failure.message});
     }
   });
 
@@ -6625,10 +6625,10 @@ FORMATAGE VOCAL STRICT : Ne génère AUCUN caractère markdown (pas d'astérisqu
           } else if (geminiSession) {
             console.log("[WebSocket] Sending realtime media/image input to Gemini Live session via sendRealtimeInput...");
             try {
-              geminiSession.sendRealtimeInput({
-                video: { data: message.data || message.image, mimeType: message.mimeType || "image/jpeg" }
-              });
-              clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "ok", message: "Photo transmise au pont Gemini Live." }));
+              const sent = forwardGeminiPhoto(geminiSession, message.data || message.image, message.mimeType);
+              clientWs.send(JSON.stringify(sent
+                ? { type: "mediaAck", captureId, status: "ok", message: "Photo transmise au pont Gemini ; analyse demandée." }
+                : { type: "mediaAck", captureId, status: "error", message: "JPEG invalide ou trop volumineux." }));
             } catch (err: any) {
               console.error("[WebSocket] Failed to send realtime image to Gemini Live:", err);
               clientWs.send(JSON.stringify({ type: "mediaAck", captureId, status: "error", message: "Impossible d’envoyer la photo à Gemini Live." }));

@@ -67,6 +67,9 @@ test("account takeover regression, session revocation and API errors", async () 
       const [code] = await closed;
       assert.equal(code, 4001);
     };
+    assert.equal((await request("/api/chat", {message:"Test local"})).status, 401);
+    assert.equal((await request("/api/chat", {message:""}, token)).status, 400);
+    assert.equal((await request("/api/chat", {message:"Test local", history:Array(31).fill({})}, token)).status, 400);
     await denyQwen(token, true); // Standard account cannot bypass the pilot gate.
     await denyQwen(admin.body.sessionToken, false); // No consent, no provider call.
 
