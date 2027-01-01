@@ -303,6 +303,15 @@ async function main() {
   assert.equal((await api(T.client,"GET",`/api/assistance/requests/${reqId}`)).body.request.depositStatus,"paye");
   assert.equal((await api(winTok,"GET",`/api/assistance/pro/missions/${reqId}`)).body.allowed.enRoute,true);
   assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/cancel`,{})).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/claims`,{kind:"annulation_acompte",message:"Demande de remboursement"})).status,200);
+  assert.equal((await api(T.client,"POST",`/api/assistance/requests/${reqId}/claims`,{kind:"annulation_acompte",message:"Nouvelle demande de remboursement"})).status,200);
+  const claims=(await pool.query("SELECT * FROM assistance_claims WHERE request_id=$1 AND kind='annulation_acompte'",[reqId])).rows;
+  assert.equal(claims.length,1);
+  assert.equal((await api(winTok,"POST",`/api/assistance/pro/missions/${reqId}/status`,{to:"en_route"})).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(T.admin,"POST",`/api/admin/assistance/payments/${depositRow.reference}/payout`)).body.code,"DEPOSIT_REVIEW");
+  assert.equal((await api(T.admin,"POST",`/api/admin/assistance/claims/${claims[0].id}/resolve`,{})).status,400);
+  assert.equal((await api(T.admin,"POST",`/api/admin/assistance/claims/${claims[0].id}/resolve`,{note:"Simulation : le client maintient sa mission, accord garage."})).status,200);
+  ok("Demande d’annulation avec acompte : unique, bloque le départ et reversement jusqu’à résolution documentée");
   ok("Acompte serveur avant départ, réponse perdue sans double paiement, montant signé, rejeu idempotent, annulation bloquée pour résolution");
   assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "en_route" })).status, 200);
   assert.equal((await api(winTok, "POST", `/api/assistance/pro/missions/${reqId}/status`, { to: "sur_place" })).status, 200);

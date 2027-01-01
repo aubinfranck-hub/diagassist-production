@@ -424,13 +424,14 @@ export default function ClientTracking({
         </div>
       )}
 
+      {r.depositReview && <Notice tone="warn">Votre demande d’annulation a été enregistrée. Le départ et les nouveaux paiements sont bloqués jusqu’à résolution par DiagAssist.</Notice>}
       {!atelier && st === "affectee" && (
         <div className="space-y-2">
           <Notice tone="info">Acompte de déplacement : il est déduit du prix total. Le mécanicien ne pourra partir qu’après confirmation du paiement. Toute annulation après paiement passe par DiagAssist.</Notice>
           {Number(r.depositAmount) > 0 ? <PaymentPanel requestId={requestId}
             amount={Number(r.depositAmount)} paymentStatus={r.depositStatus}
             redirectUrl={detail.payment?.redirectUrl || null} methods={status?.paymentMethods}
-            notConfigured={!!status && !status.paymentConfigured} canPay={r.depositStatus !== "paye"}
+            notConfigured={!!status && !status.paymentConfigured} canPay={!r.depositReview && r.depositStatus !== "paye"}
             watching={payWatching} returned={!!paymentReturn}
             onCheck={() => act("check", async () => { await api(`/requests/${requestId}/payment`); })} checking={busy === "check"} />
             : <Notice tone="info">Cette ancienne affectation doit être relancée avec une offre précisant l’acompte. Contactez DiagAssist.</Notice>}
@@ -684,7 +685,7 @@ function PaymentPanel({
           tone="info"
           action={
             <div className="grid grid-cols-1 gap-2">
-              {redirectUrl && <button className={btnSecondary} onClick={() => { window.location.href = redirectUrl; }}>Reprendre le paiement</button>}
+              {canPay && redirectUrl && <button className={btnSecondary} onClick={() => { window.location.href = redirectUrl; }}>Reprendre le paiement</button>}
               <button className={btnSecondary} disabled={checking} onClick={onCheck}>{checking ? "Vérification…" : "Vérifier mon paiement"}</button>
             </div>
           }
@@ -698,7 +699,7 @@ function PaymentPanel({
       {paymentStatus !== "en_attente" && returned && paymentStatus !== "echoue" && (
         <Notice tone="info"><span className="inline-flex items-center gap-2">{watching && <Loader2 className="w-4 h-4 animate-spin" />}Nous vérifions votre paiement…</span></Notice>
       )}
-      {paymentStatus === "echoue" && <Notice tone="error">Le paiement n'a pas abouti. Vous pouvez réessayer.</Notice>}
+      {paymentStatus === "echoue" && <Notice tone="error">Le paiement n'a pas abouti. {canPay ? 'Vous pouvez réessayer.' : 'La demande est en examen.'}</Notice>}
       {notConfigured && <Notice tone="warn">Le paiement en ligne n'est pas encore activé.</Notice>}
 
       {!notConfigured && canPay && paymentStatus === "en_attente" && !changing && (

@@ -128,6 +128,7 @@ export interface RequestSummary {
   amountAgreed?: number | null;
   depositAmount?: number;
   depositStatus?: PaymentStatus;
+  depositReview?: boolean;
   balanceAmount?: number;
   aiAnalysis?: string | null;
   createdAt?: number;

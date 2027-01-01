@@ -582,6 +582,8 @@ export function registerAssistance(d: AssistanceRouteDeps): { core: AssistanceCo
     res.json({ success: true, claims: r.rows.map((c) => ({ ...c, created_at: Number(c.created_at), resolved_at: c.resolved_at ? Number(c.resolved_at) : null })) });
   }));
   app.post(A("/claims/:id/resolve"), ...adm, writeLimiter, wrap(async (req, res) => {
+    const claim = (await core!.pool.query("SELECT kind FROM assistance_claims WHERE id=$1",[Number(req.params.id)])).rows[0];
+    if (claim?.kind === "annulation_acompte" && clean(req.body?.note,500).length < 10) throw new AssistanceError(400,"Indiquez la résolution convenue avec le client et le garage. Aucun remboursement n’est exécuté ici.");
     const r = await core!.pool.query("UPDATE assistance_claims SET status='resolue', admin_note=$2, resolved_at=$3 WHERE id=$1 RETURNING id", [Number(req.params.id), clean(req.body?.note, 500) || null, Date.now()]);
     if (!r.rowCount) return res.status(404).json({ success: false, message: "Réclamation introuvable." });
     res.json({ success: true });

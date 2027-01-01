@@ -516,6 +516,9 @@ export function createAssistanceCore(deps: CoreDeps) {
     }
   }
 
+  async function depositReviewOpen(c: Pool | PoolClient, id: string): Promise<boolean> {
+    return !!(await c.query("SELECT 1 FROM assistance_claims WHERE request_id=$1 AND kind='annulation_acompte' AND status='ouverte' LIMIT 1", [id])).rowCount;
+  }
   async function assertNoDepositCommitment(c: PoolClient, r: any) {
     if (r.deposit_status === "paye" || (await c.query("SELECT 1 FROM assistance_payments WHERE request_id=$1 AND purpose='deposit' AND status IN ('en_attente','annule','paye')", [r.id])).rowCount) {
       throw new AssistanceError(409, "Acompte engagé : contactez DiagAssist pour régler l’annulation ou le remboursement avant toute modification.", "DEPOSIT_REVIEW");
@@ -833,6 +836,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       const atelier = r.mode === "atelier";
       if (atelier && r.visit_status !== "confirmee") throw new AssistanceError(409, "Le client n'a pas encore confirmé sa venue : la mission ne peut pas avancer.", "VISIT_NOT_CONFIRMED");
       if (r.service === "remorquage") throw new AssistanceError(409, "Le remorquage est exclu.", "TOWING_DISABLED");
+      if (await depositReviewOpen(c, requestId)) throw new AssistanceError(409, "Une demande d’annulation de l’acompte est en cours d’examen. Ne partez pas et contactez DiagAssist.", "DEPOSIT_REVIEW");
       if (!atelier && to === "en_route" && (r.deposit_status !== "paye" || !(r.deposit_amount > 0))) throw new AssistanceError(409, "Le départ est bloqué tant que l’acompte de déplacement n’est pas confirmé.", "DEPOSIT_REQUIRED");
       if (atelier && to === "en_route") throw new AssistanceError(409, "En mode atelier, c'est le client qui indique son départ.", "CLIENT_TRAVELS");
       // Atelier : si le client arrive sans avoir appuyé sur « Je pars », le pro peut marquer son arrivée directement.
@@ -1003,6 +1007,7 @@ export function createAssistanceCore(deps: CoreDeps) {
     const reservation = await tx(async (c) => {
       const r = (await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE", [requestId])).rows[0];
       if (!r || r.client_phone !== clientPhone) throw new AssistanceError(404, "Demande introuvable.");
+      if (await depositReviewOpen(c, requestId)) throw new AssistanceError(409, "La demande d’annulation est en cours d’examen. Ne payez pas à nouveau.", "DEPOSIT_REVIEW");
       const deposit = r.mode !== "atelier" && r.status === "affectee";
       const purpose = deposit ? "deposit" : "balance";
       if (!deposit && r.status !== "terminee") throw new AssistanceError(409, "Le solde s’ouvre une fois l’intervention terminée.");
@@ -1171,6 +1176,10 @@ export function createAssistanceCore(deps: CoreDeps) {
   async function markPayout(reference: string, admin: string) {
     let proPhone: string | null = null, requestId = "", amount = 0;
     await tx(async (c) => {
+      const paymentRequest = (await c.query("SELECT request_id FROM assistance_payments WHERE reference=$1", [reference])).rows[0];
+      if (!paymentRequest) throw new AssistanceError(404, "Paiement introuvable.");
+      await c.query("SELECT id FROM assistance_requests WHERE id=$1 FOR UPDATE", [paymentRequest.request_id]);
+      if (await depositReviewOpen(c, paymentRequest.request_id)) throw new AssistanceError(409, "Reversement en attente de résolution de la demande d’annulation.", "DEPOSIT_REVIEW");
       const p = (await c.query("SELECT * FROM assistance_payments WHERE reference=$1 FOR UPDATE", [reference])).rows[0];
       if (!p) throw new AssistanceError(404, "Paiement introuvable.");
       if (p.status !== "paye" || p.payout_status !== "a_reverser") throw new AssistanceError(409, p.payout_status === "reverse" ? "Ce paiement a déjà été reversé au mécanicien." : "Ce paiement n'est pas à reverser.");
@@ -1216,6 +1225,22 @@ export function createAssistanceCore(deps: CoreDeps) {
   }
 
   async function addClaim(requestId: string, clientPhone: string, kind: string, message: string) {
+    if (kind === "annulation_acompte") {
+      let pro = "";
+      await tx(async c => {
+        const r=(await c.query("SELECT * FROM assistance_requests WHERE id=$1 FOR UPDATE",[requestId])).rows[0];
+        if (!r || r.client_phone !== clientPhone) throw new AssistanceError(404,"Demande introuvable.");
+        if (r.mode === "atelier" || !["en_attente","paye"].includes(r.deposit_status)) throw new AssistanceError(409,"Aucun acompte engagé.");
+        if (await depositReviewOpen(c, requestId)) return;
+        const m = clean(message,1000);
+        if (m.length < 5) throw new AssistanceError(400,"Décrivez le problème en quelques mots.");
+        await c.query("INSERT INTO assistance_claims (request_id,author_phone,kind,message,created_at) VALUES ($1,$2,'annulation_acompte',$3,$4)",[requestId,clientPhone,m,Date.now()]);
+        await logEvent(c,requestId,clientPhone,"client","annulation_acompte_demandee");
+        pro=r.assigned_phone;
+      });
+      if(pro) await notify(pro,requestId,"annulation_acompte_demandee","Annulation demandée","Le client demande l’annulation. N’engagez pas de nouveau déplacement et contactez DiagAssist.",true);
+      return;
+    }
     const r = (await pool.query("SELECT * FROM assistance_requests WHERE id=$1", [requestId])).rows[0];
     if (!r || r.client_phone !== clientPhone) throw new AssistanceError(404, "Demande introuvable.");
     const m = clean(message, 1000);
@@ -1378,10 +1403,11 @@ export function createAssistanceCore(deps: CoreDeps) {
       .map((e) => ({ at: Number(e.at), label: e.type === "creation" ? "Demande créée" : e.type === "etape" ? (atelier && e.to_status === "sur_place" ? "Arrivée au garage" : STEP_LABELS[e.to_status]) : (atelier && e.type === "acceptation" ? "Garage proposé" : atelier && e.type === "selection_offre" ? "Garage choisi" : CLIENT_TIMELINE[e.type]), status: e.to_status || null }))
       .filter((e) => e.label);
     const hasReview = review.rowCount! > 0;
+    const depositReview = await depositReviewOpen(pool, id);
     const bids = r.status === "recherche" ? await clientBids(r, settings) : [];
     return {
       request: {
-        ...summary(r, labels[r.service], settings.tariffs), faultCodes: r.fault_codes, description: r.description, contactPhone: r.contact_phone,
+        ...summary(r, labels[r.service], settings.tariffs), depositReview, faultCodes: r.fault_codes, description: r.description, contactPhone: r.contact_phone,
         position: { lat: r.lat, lng: r.lng, address: r.address, landmark: r.landmark, source: r.position_source, confirmed: r.position_confirmed },
         shareDiagnostic: r.share_diagnostic, diagnostic: r.diagnostic, aiAnalysis: r.ai_analysis, proDiagnosis: r.pro_diagnosis, cancelReason: r.cancel_reason,
       },
@@ -1389,7 +1415,7 @@ export function createAssistanceCore(deps: CoreDeps) {
       bids,
       quotes: quotes.rows.map((q) => ({ id: q.id, version: q.version, kind: q.kind, lines: q.lines, total: q.total, currency: q.currency, status: q.status, note: q.note, createdAt: Number(q.created_at), decidedAt: q.decided_at ? Number(q.decided_at) : null })),
       timeline,
-      payment: paymentView(pay.rows[0]),
+      payment: paymentView(depositReview && pay.rows[0] ? {...pay.rows[0],redirect_url:null} : pay.rows[0]),
       media: media.rows,
       review: hasReview ? { rating: review.rows[0].rating, comment: review.rows[0].comment } : null,
       allowed: {
@@ -1399,8 +1425,8 @@ export function createAssistanceCore(deps: CoreDeps) {
         review: r.status === "terminee" && !hasReview,
         claim: !!r.assigned_phone,
         decideQuote: r.quote_status === "propose" && ACTIVE_MISSION_STATUSES.includes(r.status),
-        pay: r.status === "terminee" && r.amount_due > 0 && r.payment_status !== "paye",
-        depositPay: !atelier && r.status === "affectee" && r.deposit_amount > 0 && r.deposit_status !== "paye",
+        pay: !depositReview && r.status === "terminee" && r.amount_due > 0 && r.payment_status !== "paye",
+        depositPay: !depositReview && !atelier && r.status === "affectee" && r.deposit_amount > 0 && r.deposit_status !== "paye",
         selectBid: r.status === "recherche" && bids.length > 0,
         confirmVisit: atelier && r.status === "affectee" && r.visit_status === "proposee",
         leaving: atelier && r.status === "affectee" && r.visit_status === "confirmee",
@@ -1463,10 +1489,11 @@ export function createAssistanceCore(deps: CoreDeps) {
     const open = ACTIVE_MISSION_STATUSES.includes(r.status) || (r.status === "terminee" && Date.now() - Number(r.completed_at || 0) < 48 * 3600000);
     // Atelier : téléphone et médias du client seulement après SA confirmation ; sa position n'est jamais transmise.
     const detailsOpen = open && (!atelier || r.visit_status === "confirmee");
+    const depositReview = await depositReviewOpen(pool, id);
     const s = await getSettings();
     return {
       mission: {
-        ...summary(r, labels[r.service], s.tariffs), faultCodes: r.fault_codes, description: r.description,
+        ...summary(r, labels[r.service], s.tariffs), depositReview, faultCodes: r.fault_codes, description: r.description,
         // Dépannage : position exacte, repère et téléphone, uniquement pour le professionnel affecté, tant que la mission est ouverte.
         position: !atelier && open ? { lat: r.lat, lng: r.lng, address: r.address, landmark: r.landmark, source: r.position_source } : null,
         clientPhone: detailsOpen ? r.contact_phone : null,
@@ -1481,10 +1508,10 @@ export function createAssistanceCore(deps: CoreDeps) {
       tariffs: s.tariffs[r.service] || {},
       allowed: {
         // Atelier : tant que le client n'a pas confirmé, rien n'avance ; ensuite c'est le client qui « part ».
-        enRoute: !atelier && r.status === "affectee" && r.deposit_amount > 0 && r.deposit_status === "paye",
-        surPlace: r.status === "en_route" ? (!atelier || r.visit_status === "confirmee") : atelier && r.status === "affectee" && r.visit_status === "confirmee",
-        enIntervention: r.status === "sur_place" && (!atelier || r.visit_status === "confirmee") && canStartWork(r),
-        terminer: r.status === "en_intervention" && r.quote_status !== "propose",
+        enRoute: !depositReview && !atelier && r.status === "affectee" && r.deposit_amount > 0 && r.deposit_status === "paye",
+        surPlace: !depositReview && (r.status === "en_route" ? (!atelier || r.visit_status === "confirmee") : atelier && r.status === "affectee" && r.visit_status === "confirmee"),
+        enIntervention: !depositReview && r.status === "sur_place" && (!atelier || r.visit_status === "confirmee") && canStartWork(r),
+        terminer: !depositReview && r.status === "en_intervention" && r.quote_status !== "propose",
         quote: ["sur_place", "en_intervention"].includes(r.status) && r.quote_status !== "propose",
         release: ["affectee", "en_route", "sur_place"].includes(r.status) && !["en_attente","paye"].includes(r.deposit_status),
       },
