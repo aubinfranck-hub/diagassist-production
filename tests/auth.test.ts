@@ -63,7 +63,7 @@ test("account takeover regression, session revocation and API errors", async () 
       assert.equal(scanConfig.status, 200);
       assert.equal(scanConfig.body.paymentsReady, false);
       assert.equal((await request("/api/diagnostic/bookings")).status, 401);
-      assert.equal((await request("/api/diagnostic/admin/setup", undefined, token)).status, 403);
+      assert.equal((await request("/api/diagnostic/admin/setup", undefined, token)).status, 401);
       assert.deepEqual((await request("/api/diagnostic/bookings", undefined, token)).body.bookings, []);
     } else {
       assert.equal(scanConfig.status, 503);
@@ -78,6 +78,7 @@ test("account takeover regression, session revocation and API errors", async () 
     assert.deepEqual((await request("/api/live/providers", undefined, token)).body, { qwenPilot: false });
     const admin = await request("/api/auth/login", { phoneNumber: "+2250000000000", password: "LocalTest_Only_123" });
     assert.equal(admin.status, 200);
+    if (process.env.TEST_DATABASE_URL) assert.equal((await request("/api/diagnostic/admin/setup", undefined, admin.body.sessionToken)).status, 200);
     assert.deepEqual((await request("/api/live/providers", undefined, admin.body.sessionToken)).body, { qwenPilot: true });
     const denyQwen = async (sessionToken: string, consent: boolean) => {
       const ws = new WebSocket(base.replace("http:", "ws:") + "/api/live-ws", [`auth.${sessionToken}`]);
