@@ -24,7 +24,7 @@ jobs:
           set -eu
           umask 077
           printf 'SERVICE_URL_DIAGASSIST_RECETTE_3000=https://diagassist-recette.example.test\n' > .env
-          for key in DB ACCESS ADMIN SEED; do printf 'SERVICE_PASSWORD_RECETTE_%s=%s\n' "$key" "$(openssl rand -hex 24)" >> .env; done
+          for key in DB ACCESS ADMIN SEED; do printf 'SERVICE_PASSWORD_RECETTE%s=%s\n' "$key" "$(openssl rand -hex 24)" >> .env; done
           docker compose -f compose.recette.yml config --quiet
       - name: Construire et démarrer les deux services
         run: docker compose -f compose.recette.yml up -d --build --wait --wait-timeout 180
